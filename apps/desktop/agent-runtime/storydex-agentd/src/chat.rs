@@ -243,8 +243,6 @@ fn default_followup_mode() -> String {
 pub(crate) struct StoryGenerationOptions {
     pub(crate) fragment_count: u64,
     pub(crate) chapter_length_tier: String,
-    pub(crate) chapter_word_count_target: Option<u64>,
-    pub(crate) precise_word_count_enabled: bool,
     pub(crate) continuity_tracking_enabled: bool,
     pub(crate) story_craft_enabled: bool,
     pub(crate) chapter_template_id: String,
@@ -1132,7 +1130,7 @@ pub(crate) fn validate_refactor_request(
     Ok(())
 }
 
-fn parse_story_generation(
+pub(crate) fn parse_story_generation(
     value: &Value,
 ) -> Result<Option<StoryGenerationOptions>, (&'static str, &'static str)> {
     let Some(story_generation) = value.as_object() else {
@@ -1170,10 +1168,19 @@ fn parse_story_generation(
             "invalid_request",
             "Agent storyGeneration.fragmentCount must be an integer from 1 to 20.",
         ))?;
+    let legacy_target = story_generation
+        .get("chapterWordCountTarget")
+        .map(|value| value.as_i64().filter(|target| (100..=20_000).contains(target))
+            .ok_or(("invalid_request", "Agent storyGeneration.chapterWordCountTarget must be an integer from 100 to 20000.")))
+        .transpose()?;
     let chapter_length_tier = story_generation
         .get("chapterLengthTier")
         .map(Value::as_str)
-        .unwrap_or(Some("medium"))
+        .unwrap_or_else(|| {
+            Some(crate::story::migrate_legacy_chapter_length_tier(
+                legacy_target,
+            ))
+        })
         .filter(|value| matches!(*value, "short" | "medium" | "long"))
         .ok_or((
             "invalid_request",
@@ -1196,7 +1203,7 @@ fn parse_story_generation(
             "Agent storyGeneration.chapterTemplateId must be a safe template identifier.",
         ))?
         .to_owned();
-    let precise_word_count_enabled = story_generation
+    story_generation
         .get("preciseWordCountEnabled")
         .map(Value::as_bool)
         .unwrap_or(Some(false))
@@ -1220,29 +1227,9 @@ fn parse_story_generation(
             "invalid_request",
             "Agent storyGeneration.storyCraftEnabled must be a boolean.",
         ))?;
-    let chapter_word_count_target = match story_generation.get("chapterWordCountTarget") {
-        Some(value) => Some(
-            value
-                .as_u64()
-                .filter(|target| (100..=20_000).contains(target))
-                .ok_or((
-                    "invalid_request",
-                    "Agent storyGeneration.chapterWordCountTarget must be an integer from 100 to 20000.",
-                ))?,
-        ),
-        None => None,
-    };
-    if precise_word_count_enabled && chapter_word_count_target.is_none() {
-        return Err((
-            "invalid_request",
-            "Agent precise word count requires chapterWordCountTarget from 100 to 20000.",
-        ));
-    }
     Ok(Some(StoryGenerationOptions {
         fragment_count,
         chapter_length_tier,
-        chapter_word_count_target,
-        precise_word_count_enabled,
         continuity_tracking_enabled,
         story_craft_enabled,
         chapter_template_id,
@@ -1869,7 +1856,6 @@ fn build_turn_contract(payload: &ChatStreamRequest, workspace: &Path) -> anyhow:
     let story_generation = story_generation.expect("story operation requires generation options");
 
     let chapter_count = count_story_chapters(workspace);
-    let chapter_word_count_target = story_chapter_word_count_target(workspace);
     let chapter_content_mode = if story_generation.chapter_template_id.contains("single_file") {
         "single_file"
     } else {
@@ -2011,10 +1997,7 @@ fn build_turn_contract(payload: &ChatStreamRequest, workspace: &Path) -> anyhow:
             "fragmentCount": effective_fragment_count,
             "selectedChapterTemplate": story_generation.chapter_template_id,
             "chapterContentMode": chapter_content_mode,
-            "chapterWordCountTarget": chapter_word_count_target,
-            "fragmentWordCount": chapter_word_count_target,
-            "fragmentWordCountMin": chapter_word_count_target,
-            "fragmentWordCountMax": chapter_word_count_target,
+            "chapterLengthTier": story_generation.chapter_length_tier,
             "chapterAction": chapter_action,
             "chapterActionReason": chapter_action_reason,
             "targetChapterNumber": target_chapter_number,
@@ -2029,14 +2012,7 @@ fn build_turn_contract(payload: &ChatStreamRequest, workspace: &Path) -> anyhow:
             "chapterCount": chapter_count,
             "activeFile": payload.active_file,
             "storyFormatSource": if chapter_count == 0 { "selected_chapter_template" } else { "existing_project" },
-            "wordCountPolicy": {
-                "version": 5,
-                "mode": "target",
-                "scope": "chapter",
-                "target": chapter_word_count_target,
-                "minimum": chapter_word_count_target,
-                "maximum": chapter_word_count_target,
-            },
+            "lengthGuidance": "qualitative_tier_prompt",
         },
         "contextAssembly": context.trace(),
         "knowledgeWritePolicy": {
@@ -2091,8 +2067,6 @@ fn build_turn_contract(payload: &ChatStreamRequest, workspace: &Path) -> anyhow:
         "storyGeneration": {
             "fragmentCount": story_generation.fragment_count,
             "chapterLengthTier": story_generation.chapter_length_tier,
-            "chapterWordCountTarget": story_generation.chapter_word_count_target,
-            "preciseWordCountEnabled": story_generation.precise_word_count_enabled,
             "continuityTrackingEnabled": story_generation.continuity_tracking_enabled,
             "chapterTemplateId": story_generation.chapter_template_id,
             "storyCraftEnabled": story_generation.story_craft_enabled,
@@ -2103,6 +2077,8 @@ fn build_turn_contract(payload: &ChatStreamRequest, workspace: &Path) -> anyhow:
             "fragmentWordCount",
             "fragmentWordCountMin",
             "fragmentWordCountMax",
+            "chapterWordCountTarget",
+            "wordCountPolicy",
         ] {
             turn_plan.remove(legacy_key);
         }
@@ -2110,38 +2086,10 @@ fn build_turn_contract(payload: &ChatStreamRequest, workspace: &Path) -> anyhow:
             "chapterLengthTier".into(),
             Value::String(story_generation.chapter_length_tier.clone()),
         );
-        if story_generation.precise_word_count_enabled {
-            turn_plan.insert(
-                "chapterWordCountTarget".into(),
-                json!(story_generation.chapter_word_count_target),
-            );
-            turn_plan.insert(
-                "wordCountPolicy".into(),
-                json!({
-                    "version": 5,
-                    "mode": "precise",
-                    "scope": "candidate",
-                    "target": story_generation.chapter_word_count_target,
-                    "tolerance": 0.10,
-                }),
-            );
-        } else {
-            if let Some(target) = story_generation.chapter_word_count_target {
-                turn_plan.insert("chapterWordCountTarget".into(), json!(target));
-            } else {
-                turn_plan.remove("chapterWordCountTarget");
-            }
-            turn_plan.insert(
-                "wordCountPolicy".into(),
-                json!({
-                    "version": 5,
-                    "mode": "guidance",
-                    "scope": "candidate",
-                    "tier": story_generation.chapter_length_tier,
-                    "target": story_generation.chapter_word_count_target,
-                }),
-            );
-        }
+        turn_plan.insert(
+            "lengthGuidance".into(),
+            Value::String("qualitative_tier_prompt".to_owned()),
+        );
     }
     Ok(contract)
 }
@@ -2163,20 +2111,6 @@ fn count_story_chapters(workspace: &Path) -> usize {
                 .count()
         })
         .unwrap_or(0)
-}
-
-fn story_chapter_word_count_target(workspace: &Path) -> u64 {
-    let settings_path = workspace.join(".storydex/config/project-settings.json");
-    fs::read_to_string(settings_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|settings| {
-            settings
-                .get("chapterWordCountTarget")
-                .and_then(Value::as_u64)
-        })
-        .filter(|target| (100..=20_000).contains(target))
-        .unwrap_or(3000)
 }
 
 fn provider_identity(state: &AppState) -> anyhow::Result<ProviderIdentity> {
@@ -4493,11 +4427,11 @@ mod tests {
             contract["turnPlan"]["authoritativeFragmentPaths"],
             json!(["chapters/第1章 未命名/001.md"])
         );
-        assert_eq!(contract["turnPlan"]["wordCountPolicy"]["mode"], "guidance");
         assert_eq!(
-            contract["turnPlan"]["wordCountPolicy"]["scope"],
-            "candidate"
+            contract["turnPlan"]["lengthGuidance"],
+            "qualitative_tier_prompt"
         );
+        assert!(contract["turnPlan"].get("wordCountPolicy").is_none());
         for legacy_key in [
             "chapterWordCountTarget",
             "fragmentWordCount",
@@ -4509,7 +4443,7 @@ mod tests {
     }
 
     #[test]
-    fn create_new_precise_turn_contract_keeps_the_explicit_target() {
+    fn create_new_legacy_word_target_fields_are_ignored_in_turn_contract() {
         let directory = tempdir().expect("tempdir");
         let workspace = directory.path().join("workspace");
         std::fs::create_dir_all(workspace.join("chapters")).expect("chapters");
@@ -4533,18 +4467,29 @@ mod tests {
         .expect("request");
 
         let contract = build_turn_contract(&payload, &workspace).expect("turn contract");
-        assert_eq!(contract["storyGeneration"]["chapterWordCountTarget"], 4200);
-        assert_eq!(contract["storyGeneration"]["preciseWordCountEnabled"], true);
+        assert!(
+            contract["storyGeneration"]
+                .get("chapterWordCountTarget")
+                .is_none()
+        );
+        assert!(
+            contract["storyGeneration"]
+                .get("preciseWordCountEnabled")
+                .is_none()
+        );
+        assert_eq!(contract["storyGeneration"]["chapterLengthTier"], "medium");
         assert_eq!(contract["storyGeneration"]["storyCraftEnabled"], true);
         assert_eq!(
             contract["storyGeneration"]["continuityTrackingEnabled"],
             true
         );
-        assert_eq!(contract["turnPlan"]["chapterWordCountTarget"], 4200);
-        assert_eq!(contract["turnPlan"]["wordCountPolicy"]["mode"], "precise");
-        assert_eq!(contract["turnPlan"]["wordCountPolicy"]["target"], 4200);
+        assert!(contract["turnPlan"].get("chapterWordCountTarget").is_none());
+        assert!(contract["turnPlan"].get("wordCountPolicy").is_none());
+        assert_eq!(
+            contract["turnPlan"]["lengthGuidance"],
+            "qualitative_tier_prompt"
+        );
 
-        // The same target remains a hint when the user disables strict checking.
         let mut guidance_payload = payload;
         guidance_payload.story_generation["preciseWordCountEnabled"] = json!(false);
         guidance_payload.story_generation["continuityTrackingEnabled"] = json!(false);
@@ -4557,13 +4502,17 @@ mod tests {
         );
         let contract =
             build_turn_contract(&guidance_payload, &workspace).expect("guidance contract");
-        assert_eq!(
-            contract["storyGeneration"]["preciseWordCountEnabled"],
-            false
+        assert!(
+            contract["storyGeneration"]
+                .get("preciseWordCountEnabled")
+                .is_none()
         );
-        assert_eq!(contract["turnPlan"]["chapterWordCountTarget"], 4200);
-        assert_eq!(contract["turnPlan"]["wordCountPolicy"]["mode"], "guidance");
-        assert_eq!(contract["turnPlan"]["wordCountPolicy"]["target"], 4200);
+        assert!(contract["turnPlan"].get("chapterWordCountTarget").is_none());
+        assert!(contract["turnPlan"].get("wordCountPolicy").is_none());
+        assert_eq!(
+            contract["turnPlan"]["lengthGuidance"],
+            "qualitative_tier_prompt"
+        );
         assert_eq!(
             contract["storyGeneration"]["continuityTrackingEnabled"],
             false
@@ -4601,7 +4550,11 @@ mod tests {
         let contract = build_turn_contract(&payload, &workspace).expect("turn contract");
         assert_eq!(contract["intentFrame"]["operationType"], "create_new");
         assert_eq!(contract["turnPlan"]["chapterLengthTier"], "medium");
-        assert_eq!(contract["turnPlan"]["wordCountPolicy"]["mode"], "guidance");
+        assert_eq!(
+            contract["turnPlan"]["lengthGuidance"],
+            "qualitative_tier_prompt"
+        );
+        assert!(contract["turnPlan"].get("wordCountPolicy").is_none());
         assert_eq!(contract["storyGeneration"]["chapterLengthTier"], "medium");
     }
 
@@ -4652,8 +4605,9 @@ mod tests {
             true
         );
         assert_eq!(
-            contract["turnPlan"]["wordCountPolicy"]["scope"],
-            "candidate"
+            contract["turnPlan"]["lengthGuidance"],
+            "qualitative_tier_prompt"
         );
+        assert!(contract["turnPlan"].get("wordCountPolicy").is_none());
     }
 }

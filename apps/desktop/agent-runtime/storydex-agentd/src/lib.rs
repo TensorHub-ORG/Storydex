@@ -51,6 +51,7 @@ mod execution;
 mod feedback;
 mod followup;
 mod help;
+#[cfg(test)]
 mod length_tier_calibration;
 mod presets;
 mod project;
@@ -2346,10 +2347,10 @@ mod tests {
         assert_eq!(body["data"]["segmentExtension"], ".txt");
         assert_eq!(body["data"]["chapterLengthTier"], "long");
         assert_eq!(body["data"]["storyLengthTierEnabled"], true);
-        assert_eq!(body["data"]["chapterWordCountTarget"], 6000);
-        assert_eq!(body["data"]["storyFragmentWordCountMin"], 6000);
-        assert_eq!(body["data"]["storyFragmentWordCountMax"], 6000);
-        assert_eq!(body["data"]["preciseWordCountEnabled"], true);
+        assert!(body["data"]["chapterWordCountTarget"].is_null());
+        assert!(body["data"]["storyFragmentWordCountMin"].is_null());
+        assert!(body["data"]["storyFragmentWordCountMax"].is_null());
+        assert!(body["data"]["preciseWordCountEnabled"].is_null());
         assert_eq!(body["data"]["continuityTrackingEnabled"], false);
         assert_eq!(body["data"]["storyCraftEnabled"], false);
 
@@ -2366,10 +2367,10 @@ mod tests {
         assert_eq!(body["data"]["chapterCompletion"]["chapters/第1章"], true);
         assert_eq!(body["data"]["storyCraftEnabled"], false);
         assert_eq!(body["data"]["segmentExtension"], ".txt");
-        assert_eq!(body["data"]["chapterWordCountTarget"], 6000);
-        assert_eq!(body["data"]["preciseWordCountEnabled"], true);
+        assert!(body["data"]["chapterWordCountTarget"].is_null());
+        assert!(body["data"]["preciseWordCountEnabled"].is_null());
 
-        // Disabling strict checking preserves the target through disk persistence.
+        // Older clients may still send the removed flag, which no longer persists.
         let response = router(state.clone())
             .oneshot(protected_json_request_with_method(
                 "PUT",
@@ -2385,8 +2386,9 @@ mod tests {
             .expect("reload settings");
         assert_eq!(response.status(), StatusCode::OK);
         let body = response_json(response).await;
-        assert_eq!(body["data"]["chapterWordCountTarget"], 6000);
-        assert_eq!(body["data"]["preciseWordCountEnabled"], false);
+        assert_eq!(body["data"]["chapterLengthTier"], "long");
+        assert!(body["data"]["chapterWordCountTarget"].is_null());
+        assert!(body["data"]["preciseWordCountEnabled"].is_null());
         assert_eq!(body["data"]["continuityTrackingEnabled"], false);
         assert_eq!(body["data"]["storyCraftEnabled"], false);
 

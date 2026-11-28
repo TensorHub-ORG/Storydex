@@ -28,7 +28,7 @@ mod knowledge_stability_tests;
 use knowledge_identity::SourceIdentities;
 
 const WIKI_ROOT: &str = ".storydex/wiki";
-const WIKI_CATEGORY_SCHEMA_VERSION: &str = "story-wiki-rust-v4";
+const WIKI_CATEGORY_SCHEMA_VERSION: &str = "story-wiki-rust-v5";
 const SOURCE_IDENTITIES_PATH: &str = ".storydex/knowledge/source-identities.json";
 const INTERNAL_PATH_PREFIXES: [&str; 2] = [".storydex/.agent/", ".storydex/.cache/"];
 const DEFAULT_BRANCH: &str = "develop";
@@ -994,7 +994,11 @@ impl StorydexKnowledge {
         let mut previous_chapter_id = None::<String>;
         let mut chapter_order = 0usize;
         for source in sources {
-            if source.relative_path.starts_with(".storydex/knowledge/") {
+            if source.relative_path.starts_with(".storydex/knowledge/")
+                || source
+                    .relative_path
+                    .starts_with(".storydex/memory/continuity/")
+            {
                 continue;
             }
             let title = if source.title.trim().is_empty() {
@@ -1054,6 +1058,119 @@ impl StorydexKnowledge {
                 previous_chapter_id = Some(id);
             }
         }
+        let continuity_observations = continuity_observations(sources);
+        let character_node_ids = nodes
+            .iter()
+            .filter(|node| node["type"] == "character")
+            .filter_map(|node| {
+                Some((
+                    node["label"].as_str()?.to_owned(),
+                    node["id"].as_str()?.to_owned(),
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut chapter_node_ids = HashMap::new();
+        for source in sources.iter().filter(|source| source.kind == "chapter") {
+            if let Some(id) = identities.id_at(&source.relative_path) {
+                chapter_node_ids.insert(source.relative_path.as_str(), id.to_owned());
+            }
+        }
+        for observation in &continuity_observations {
+            let id = observation["id"].as_str().unwrap_or_default();
+            let source_path = observation["sourcePath"].as_str().unwrap_or_default();
+            let quote = observation["quote"].as_str().unwrap_or_default();
+            let kind = observation["kind"].as_str().unwrap_or_default();
+            let key = observation["key"].as_str().unwrap_or_default();
+            let status = observation["status"].as_str().unwrap_or_default();
+            let category = if kind == "character" {
+                "characters"
+            } else {
+                "plot"
+            };
+            let mut source_paths = observation["history"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["sourcePath"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            source_paths.push(source_path.to_owned());
+            source_paths.dedup();
+            let source_refs = observation["history"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| json!({"path": item["sourcePath"], "quote": item["quote"]}))
+                .chain(std::iter::once(
+                    json!({"path": source_path, "quote": quote}),
+                ))
+                .collect::<Vec<_>>();
+            let mut details = vec![
+                format!("记录类型：{kind}"),
+                format!("记录状态：{status}"),
+                format!("最新正文来源：{source_path}"),
+                format!("正文引文：{quote}"),
+            ];
+            if let Some(characters) = observation["characters"].as_array() {
+                let names = characters
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                if !names.is_empty() {
+                    details.push(format!("涉及人物：{}", names.join("、")));
+                }
+            }
+            entries.push(json!({
+                "id": id,
+                "title": key,
+                "category": category,
+                "categoryLabel": category_label(category),
+                "summary": observation["summary"],
+                "details": details,
+                "sourcePaths": source_paths,
+                "sourceRefs": source_refs,
+                "knowledgeStatus": "observed",
+                "observationKind": kind,
+                "observationStatus": status,
+            }));
+            nodes.push(json!({
+                "id": id,
+                "label": key,
+                "type": "event",
+                "category": category,
+                "entryId": id,
+                "summary": observation["summary"],
+                "knowledgeStatus": "observed",
+                "observationKind": kind,
+                "observationStatus": status,
+                "narrativeOrder": observation["narrativeOrder"],
+            }));
+            if let Some(chapter_id) = chapter_node_ids.get(source_path) {
+                edges.push(json!({
+                    "source": chapter_id,
+                    "target": id,
+                    "type": "continuity_observation",
+                    "label": "正文观察",
+                    "evidence": quote,
+                    "knowledgeStatus": "observed",
+                }));
+            }
+            if let Some(characters) = observation["characters"].as_array() {
+                for character_id in characters
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|name| character_node_ids.get(name))
+                {
+                    edges.push(json!({
+                        "source": character_id,
+                        "target": id,
+                        "type": "character_observation",
+                        "label": "相关观察",
+                        "evidence": quote,
+                        "knowledgeStatus": "observed",
+                    }));
+                }
+            }
+        }
         Ok(json!({
             "version": 1,
             "schemaVersion": 3,
@@ -1067,12 +1184,12 @@ impl StorydexKnowledge {
             "summary": overview_summary,
             "categoryLabels": {"overview": "项目总览", "characters": "角色", "plot": "剧情", "setting": "设定"},
             "nodeTypeLabels": {"project": "项目", "chapter": "章节", "character": "角色", "event": "事件", "setting": "设定", "document": "文档"},
-            "graphPolicy": {"mode": "evidence_grounded_local_v1", "agentGraphAccepted": false, "coOccurrenceIsRelationship": false},
+            "graphPolicy": {"mode": "evidence_grounded_local_v1", "agentGraphAccepted": false, "coOccurrenceIsRelationship": false, "continuityObservations": "quote_bound"},
             "status": "ready",
             "projectionFreshness": "fresh",
             "entries": entries,
             "graph": {"nodes": nodes, "edges": edges},
-            "sourceStats": {"scannedFiles": sources.len(), "chapterFiles": chapter_count, "characters": character_count},
+            "sourceStats": {"scannedFiles": sources.len(), "chapterFiles": chapter_count, "characters": character_count, "continuityObservations": continuity_observations.len()},
             "diagnostics": [],
         }))
     }
@@ -1247,7 +1364,11 @@ fn collect_source_files(
         if raw_text.is_empty() {
             continue;
         }
-        let text = if extension == "json" {
+        let is_chapter = relative.starts_with("chapters/") && crate::is_chapter_entry(&name, false);
+        let text = if is_chapter {
+            // Continuity records bind quotations and hashes to the exact chapter bytes on disk.
+            raw_text
+        } else if extension == "json" {
             match serde_json::from_str::<Value>(&raw_text) {
                 Ok(value) => serde_json::to_string_pretty(&value)
                     .context("failed to normalize JSON Storydex source")?,
@@ -1256,7 +1377,7 @@ fn collect_source_files(
         } else {
             normalize_source_text(&raw_text)
         };
-        let kind = if relative.starts_with("chapters/") && crate::is_chapter_entry(&name, false) {
+        let kind = if is_chapter {
             "chapter"
         } else if relative.starts_with(".storydex/scripts/") {
             "planned"
@@ -1346,6 +1467,169 @@ fn is_character_card_path(relative_path: &str) -> bool {
         );
     }
     tail.len() == 2 && tail[0] == "cards"
+}
+
+pub fn continuity_record_path(paths: &[&str]) -> Result<String> {
+    let first = Path::new(paths.first().context("缺少来源")?);
+    let parent = first.parent().context("缺少章节目录")?;
+    for source in paths {
+        let path = Path::new(source);
+        ensure!(
+            !source.contains('\\')
+                && path.starts_with("chapters")
+                && path.components().all(|p| matches!(p, Component::Normal(_)))
+                && path.parent() == Some(parent),
+            "记录必须使用同一章的规范来源路径"
+        );
+    }
+    let chapter = if parent == Path::new("chapters") {
+        ensure!(paths.len() == 1, "平铺文件不能合并为一章");
+        first
+    } else {
+        parent
+    };
+    let digest = hex_digest(chapter.to_string_lossy().replace('\\', "/").as_bytes());
+    Ok(format!(".storydex/memory/continuity/{digest}.json"))
+}
+
+fn continuity_observations(sources: &[ProjectionSource]) -> Vec<Value> {
+    let sources_by_path = sources
+        .iter()
+        .map(|source| (source.relative_path.as_str(), source))
+        .collect::<HashMap<_, _>>();
+    let chapter_order = sources
+        .iter()
+        .filter(|source| source.kind == "chapter")
+        .enumerate()
+        .map(|(index, source)| (source.relative_path.as_str(), index + 1))
+        .collect::<HashMap<_, _>>();
+    let mut observations = BTreeMap::<(String, String), Vec<Value>>::new();
+
+    let mut records = Vec::new();
+    for source in sources.iter().filter(|s| {
+        Path::new(&s.relative_path).parent() == Some(Path::new(".storydex/memory/continuity"))
+            && s.relative_path.ends_with(".json")
+    }) {
+        let Ok(record) = serde_json::from_str::<Value>(&source.text) else {
+            return Vec::new();
+        };
+        let Some(paths) = record["sources"].as_array().and_then(|items| {
+            items
+                .iter()
+                .map(|item| item["path"].as_str())
+                .collect::<Option<Vec<_>>>()
+        }) else {
+            return Vec::new();
+        };
+        if record["schemaVersion"] != 1
+            || !record["entries"].is_array()
+            || !continuity_record_path(&paths).is_ok_and(|path| path == source.relative_path)
+        {
+            return Vec::new();
+        }
+        records.push((paths[0].to_owned(), record));
+    }
+    records.sort_by(|(a, _), (b, _)| crate::compare_chapter_paths(a, b));
+    for (first_path, record) in records {
+        let record_sources = record["sources"].as_array().expect("checked first source");
+        let entries = record["entries"].as_array().expect("checked entries");
+        let parent = Path::new(&first_path).parent();
+        let expected_paths = record_sources
+            .iter()
+            .filter_map(|item| item["path"].as_str())
+            .collect::<HashSet<_>>();
+        let manifest_valid = expected_paths.len() == record_sources.len()
+            && record_sources.iter().all(|item| {
+                item["path"]
+                    .as_str()
+                    .and_then(|path| sources_by_path.get(path))
+                    .is_some_and(|chapter| {
+                        chapter.kind == "chapter"
+                            && parent == Path::new(&chapter.relative_path).parent()
+                            && item["sha256"].as_str() == Some(&chapter.sha256)
+                    })
+            })
+            && if parent == Some(Path::new("chapters")) {
+                expected_paths.len() == 1
+            } else {
+                chapter_order
+                    .keys()
+                    .filter(|p| Path::new(p).parent() == parent)
+                    .all(|p| expected_paths.contains(p))
+            };
+        let rejected = record["rejectedEntries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if rejected.iter().any(|item| {
+            item["kind"].as_str().unwrap_or_default().is_empty()
+                || item["key"].as_str().unwrap_or_default().is_empty()
+        }) {
+            observations.clear();
+        }
+        for entry in entries {
+            let kind = entry["kind"].as_str().unwrap_or_default();
+            let key = entry["key"].as_str().unwrap_or_default();
+            let summary = entry["summary"].as_str().unwrap_or_default();
+            let status = entry["status"].as_str().unwrap_or_default();
+            let source_path = entry["sourcePath"].as_str().unwrap_or_default();
+            let quote = entry["quote"].as_str().unwrap_or_default();
+            let identity = (kind.to_owned(), key.to_owned());
+            if !manifest_valid
+                || !matches!(kind, "character" | "thread" | "event" | "commitment")
+                || key.trim().is_empty()
+                || summary.trim().is_empty()
+                || !matches!(status, "active" | "resolved" | "abandoned")
+                || quote.trim().is_empty()
+                || !expected_paths.contains(source_path)
+                || !sources_by_path
+                    .get(source_path)
+                    .is_some_and(|chapter| chapter.text.contains(quote))
+            {
+                observations.remove(&identity);
+                continue;
+            }
+            let Some(order) = chapter_order.get(source_path).copied() else {
+                continue;
+            };
+            let characters = entry["characters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let observation = json!({
+                "sourcePath": source_path,
+                "quote": quote,
+                "summary": summary,
+                "status": status,
+                "characters": characters,
+                "narrativeOrder": order,
+            });
+            observations.entry(identity).or_default().push(observation);
+        }
+        for item in rejected {
+            if let (Some(kind), Some(key)) = (item["kind"].as_str(), item["key"].as_str()) {
+                observations.remove(&(kind.to_owned(), key.to_owned()));
+            }
+        }
+    }
+
+    observations
+        .into_iter()
+        .filter_map(|((kind, key), mut history)| {
+            let mut latest = history.pop()?;
+            let history_start = history.len().saturating_sub(20);
+            let history = history.drain(history_start..).collect::<Vec<_>>();
+            let stable_key = format!("{kind}\n{key}");
+            latest["id"] = json!(format!("continuity:{}", hex_digest(stable_key.as_bytes())));
+            latest["kind"] = json!(kind);
+            latest["key"] = json!(key);
+            latest["history"] = json!(history);
+            Some(latest)
+        })
+        .collect()
 }
 
 fn compress_source_text(text: &str, limit: usize) -> String {
@@ -4254,6 +4538,143 @@ mod tests {
         assert_eq!(
             rebuilt["graphChecksum"],
             second_incremental["graphChecksum"]
+        );
+    }
+
+    #[test]
+    fn knowledge_projects_only_quote_bound_continuity_and_keeps_latest_state_stable() {
+        let directory = tempdir().expect("knowledge project");
+        let chapters = directory.path().join("chapters");
+        let characters = directory.path().join(".storydex/characters");
+        let continuity = directory.path().join(".storydex/memory/continuity");
+        fs::create_dir_all(&chapters).expect("chapters");
+        fs::create_dir_all(&characters).expect("characters");
+        fs::create_dir_all(&continuity).expect("continuity");
+        fs::write(characters.join("沈岚.md"), "# 沈岚\n海上救援员。").expect("沈岚 character");
+        fs::write(characters.join("顾禾.md"), "# 顾禾\n灯塔管理员。").expect("顾禾 character");
+
+        let chapter_one = "# 第一章\r\n沈岚把备用钥匙放回桌上，没有交给顾禾。";
+        fs::write(chapters.join("001.md"), chapter_one).expect("chapter one");
+        let chapter_one_path = "chapters/001.md";
+        let first_record = directory
+            .path()
+            .join(continuity_record_path(&[chapter_one_path]).expect("first record path"));
+        let chapter_one_record = json!({
+            "schemaVersion": 1,
+            "sources": [{"path": chapter_one_path, "sha256": hex_digest(chapter_one.as_bytes())}],
+            "entries": [{
+                "kind": "character",
+                "key": "沈岚/对顾禾的态度",
+                "summary": "沈岚暂时拒绝把备用钥匙交给顾禾。",
+                "status": "active",
+                "characters": ["沈岚", "顾禾"],
+                "sourcePath": chapter_one_path,
+                "quote": "沈岚把备用钥匙放回桌上，没有交给顾禾。"
+            }]
+        });
+        fs::write(
+            first_record,
+            serde_json::to_vec(&chapter_one_record).expect("record json"),
+        )
+        .expect("chapter one record");
+
+        let knowledge = StorydexKnowledge::new(directory.path()).expect("knowledge service");
+        let first = knowledge.sync(false).expect("first sync");
+        let first_observation = first["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["title"] == "沈岚/对顾禾的态度")
+            .expect("first observation");
+        let stable_id = first_observation["id"].as_str().expect("observation id");
+        assert_eq!(first_observation["knowledgeStatus"], "observed");
+        assert_eq!(
+            first_observation["sourceRefs"][0]["quote"],
+            "沈岚把备用钥匙放回桌上，没有交给顾禾。"
+        );
+        assert!(
+            first["graph"]["edges"]
+                .as_array()
+                .expect("edges")
+                .iter()
+                .any(|edge| edge["type"] == "character_observation"
+                    && edge["evidence"] == "沈岚把备用钥匙放回桌上，没有交给顾禾。")
+        );
+
+        let chapter_two = "# 第二章\r\n沈岚把钥匙递给顾禾，让她今晚替自己守灯。";
+        fs::write(chapters.join("002.md"), chapter_two).expect("chapter two");
+        let chapter_two_path = "chapters/002.md";
+        let second_record = directory
+            .path()
+            .join(continuity_record_path(&[chapter_two_path]).expect("second record path"));
+        let chapter_two_record = json!({
+            "schemaVersion": 1,
+            "sources": [{"path": chapter_two_path, "sha256": hex_digest(chapter_two.as_bytes())}],
+            "entries": [{
+                "kind": "character",
+                "key": "沈岚/对顾禾的态度",
+                "summary": "沈岚把钥匙交给顾禾，并把守灯一事托付给她。",
+                "status": "active",
+                "characters": ["沈岚", "顾禾"],
+                "sourcePath": chapter_two_path,
+                "quote": "沈岚把钥匙递给顾禾，让她今晚替自己守灯。"
+            }]
+        });
+        fs::write(
+            &second_record,
+            serde_json::to_vec(&chapter_two_record).expect("record json"),
+        )
+        .expect("chapter two record");
+
+        let second = knowledge.sync(false).expect("second sync");
+        let latest = second["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| entry["id"] == stable_id)
+            .expect("latest observation");
+        assert_eq!(
+            latest["summary"],
+            "沈岚把钥匙交给顾禾，并把守灯一事托付给她。"
+        );
+        assert_eq!(latest["details"][2], "最新正文来源：chapters/002.md");
+        assert_eq!(latest["sourceRefs"].as_array().expect("history").len(), 2);
+        assert_eq!(second["knowledgeRevision"], 2);
+        assert_ne!(first["graphChecksum"], second["graphChecksum"]);
+        assert_eq!(knowledge.sync(false).expect("unchanged")["noChanges"], true);
+        assert!(
+            !second["graph"]["edges"]
+                .as_array()
+                .expect("edges")
+                .iter()
+                .any(|edge| edge["type"] == "relationship"
+                    && edge["source"] != "project:root"
+                    && edge["target"] != latest["id"])
+        );
+        fs::write(chapters.join("002.md"), chapter_two.replace("递给", "收回"))
+            .expect("revise chapter");
+        let stale = knowledge.sync(false).expect("changed evidence");
+        assert_eq!(stale["sourceStats"]["continuityObservations"], 0);
+
+        fs::write(chapters.join("002.md"), chapter_two).expect("restore chapter");
+        let mut partial = chapter_two_record;
+        partial["entries"][0]["key"] = json!("今晚值班");
+        partial["rejectedEntries"] =
+            json!([{"kind":"character", "key":"沈岚/对顾禾的态度", "reason":"引文不符"}]);
+        fs::write(&second_record, serde_json::to_vec(&partial).expect("JSON"))
+            .expect("partial record");
+        let rejected = knowledge.sync(false).expect("partial sync");
+        assert_eq!(rejected["sourceStats"]["continuityObservations"], 1);
+        fs::copy(&second_record, continuity.join("wrong-chapter.json"))
+            .expect("misplaced duplicate");
+        let ambiguous = knowledge.sync(false).expect("ambiguous records");
+        assert_eq!(ambiguous["sourceStats"]["continuityObservations"], 0);
+        assert!(
+            !rejected["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .any(|entry| entry["id"] == stable_id)
         );
     }
 

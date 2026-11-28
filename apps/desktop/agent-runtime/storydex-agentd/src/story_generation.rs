@@ -3,9 +3,6 @@ use crate::chat::ChatStreamRequest;
 use crate::chat::ProviderIdentity;
 use crate::chat::StoryGenerationOptions;
 use crate::chat::with_event_identity;
-use crate::length_tier_calibration::{
-    CalibrationSampleInput, ShortCalibrationSummary, read_tier_summary, record_tier_sample,
-};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -21,28 +18,16 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-const SHORT_HARD_MINIMUM: usize = 700;
-const SHORT_RUNTIME_MAXIMUM: usize = 4_000;
-const MEDIUM_HARD_MINIMUM: usize = 1_800;
-const MEDIUM_RUNTIME_MAXIMUM: usize = 7_200;
-const LONG_HARD_MINIMUM: usize = 2_500;
-const LONG_RUNTIME_MAXIMUM: usize = 9_000;
 const STORY_COUNTING_RULE: &str = "count every non-whitespace Unicode character in the prose itself; summary/details/thinking wrapper blocks are excluded";
 const CONTINUITY_OUTPUT_BUDGET: u64 = 16_384;
+const STORY_OUTPUT_TOKEN_BUDGET: u64 = 32_768;
+const STORY_OUTPUT_RECOVERY_TOKEN_BUDGET: u64 = 65_536;
 
-// Character acceptance limits are not token budgets: Chinese tokenization and
-// native reasoning both consume output tokens. Keep room for each separately.
-fn story_output_token_budget(maximum_characters: usize, effort: &str) -> u64 {
-    let reasoning = match effort {
-        "low" => 8_192,
-        "medium" => 16_384,
-        "xhigh" | "max" => 49_152,
-        _ => 32_768,
-    };
-    (maximum_characters as u64 * 2 + reasoning).clamp(16_384, 65_536)
+fn story_output_token_budget() -> u64 {
+    STORY_OUTPUT_TOKEN_BUDGET
 }
 
-const CHAPTER_PROSE_GUIDANCE: &str = "按本章目标篇幅与情节重要程度安排详略，写清关键行动、人物反应、决定及其后果，普通过渡可以概述。保持既有事实和本章结尾落点，避免匆忙收束、重复描写或无关支线凑字。只输出完整正文，不输出字数统计或写作计划。";
+const CHAPTER_PROSE_GUIDANCE: &str = "让本章要求通过人物实际行动、选择和后果发生。关键处写出什么触动了人物，他因此怎样行动。交锋时分清谁目击、谁在追问、谁有意回避；人物动作后紧接的对白应属于该人物，换人开口时给读者清楚的线索。已交接的物件、已作出的承诺和上章结尾的处境要接得上。按篇幅档位安排详略，常规事务简洁带过，写到作者指定的落点收束。只输出完整正文。";
 
 fn completion_is_truncated(completion: &Value, budget: u64) -> bool {
     let reason = completion
@@ -170,7 +155,10 @@ where
     Fut: std::future::Future<Output = Result<Value>>,
 {
     let tier = options.chapter_length_tier.as_str();
-    let (tier_hard_minimum, tier_runtime_safety_maximum) = tier_bounds(tier)?;
+    ensure!(
+        matches!(tier, "short" | "medium" | "long"),
+        "unsupported story length tier {tier}"
+    );
     ensure!(
         payload.writes_allowed
             && payload
@@ -187,50 +175,13 @@ where
     )?;
     ensure_story_targets_are_authorized(payload, workspace, &targets)?;
     let effective_fragment_count = targets.len();
-    let chapter_target = options
-        .chapter_word_count_target
-        .map(|value| value as usize);
-    let enforce_length = options.precise_word_count_enabled;
-    let calibration = if let Some(target) = chapter_target {
-        let (preferred_minimum, preferred_maximum) = precise_word_count_bounds(target);
-        ShortCalibrationSummary {
-            status: if enforce_length {
-                "precise_target"
-            } else {
-                "guidance"
-            }
-            .to_owned(),
-            preferred_minimum,
-            preferred_maximum,
-        }
-    } else {
-        read_tier_summary(workspace, &identity.id, &identity.model, tier)?
-    };
-    let hard_minimum = chapter_target
-        .map(|_| calibration.preferred_minimum)
-        .unwrap_or(tier_hard_minimum);
-    let runtime_safety_maximum = chapter_target
-        .map(|_| calibration.preferred_maximum)
-        .unwrap_or(tier_runtime_safety_maximum);
-    let length_prompt = chapter_target
-        .map(|target| {
-            let range = if enforce_length {
-                format!("接受范围为 {}—{} 字。", calibration.preferred_minimum, calibration.preferred_maximum)
-            } else {
-                "篇幅为参考目标，按剧情自然展开和收束。".to_owned()
-            };
-            format!("本章目标约 {target} 字，按正文非空白字符计数，含标点。{range}\n{CHAPTER_PROSE_GUIDANCE}")
-        })
-        .unwrap_or_else(|| format!(
-            "{}\n{CHAPTER_PROSE_GUIDANCE}", tier_prompt(tier)
-        ));
+    let length_prompt = format!("{}\n{CHAPTER_PROSE_GUIDANCE}", tier_prompt(tier));
     let fragment_prompt = if effective_fragment_count > 1 {
         "\n\nWrite continuous prose with clear blank-line paragraph boundaries. Storydex will split the prose programmatically into the planned fragment files; do not emit fragment labels or separate metadata."
     } else {
         ""
     };
-    let initial_output_budget =
-        story_output_token_budget(runtime_safety_maximum, &payload.reasoning_effort);
+    let initial_output_budget = story_output_token_budget();
     let mut context = match payload.story_context.as_ref() {
         Some(context) => context.clone(),
         None => crate::story_context::prepare(workspace, payload)?,
@@ -342,7 +293,7 @@ where
         let mut request = provider_request.clone();
         request["messages"] = json!([
             {"role": "system", "content": crate::story_craft::PLAN_GUIDANCE},
-            {"role": "user", "content": format!("本书写作要求：\n{}\n\n项目依据：\n{}\n\n作者本次要求：\n{}\n本章目标篇幅：{:?}字。", context.preset, context.references, payload.prompt, chapter_target)}
+            {"role": "user", "content": format!("本书写作要求：\n{}\n\n项目依据：\n{}\n\n作者本次要求：\n{}\n{}", context.preset, context.references, payload.prompt, tier_prompt(tier))}
         ]);
         request["maxOutputTokens"] = json!(crate::story_craft::OUTPUT_BUDGET);
         request["reasoningEffort"] = json!("low");
@@ -441,7 +392,6 @@ where
                 session_id,
                 tier,
                 provider_mode(state),
-                enforce_length,
                 0,
             )
             .await?;
@@ -455,7 +405,6 @@ where
             .await;
         }
     }
-    let provider_started = Instant::now();
     let completion = match complete(provider_request.clone()).await {
         Ok(value) => {
             emit_story_provider_attempt(sender, trace_events, trace_id, session_id, "success", "")
@@ -470,7 +419,6 @@ where
                 session_id,
                 tier,
                 provider_mode(state),
-                enforce_length,
                 1,
             )
             .await?;
@@ -506,7 +454,6 @@ where
                 session_id,
                 tier,
                 provider_mode(state),
-                enforce_length,
                 1,
             )
             .await?;
@@ -531,7 +478,6 @@ where
             });
         }
     };
-    let draft_duration_ms = provider_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let mut content = completion
         .get("content")
         .and_then(Value::as_str)
@@ -554,7 +500,6 @@ where
             session_id,
             tier,
             provider_mode,
-            enforce_length,
             1,
         )
         .await?;
@@ -566,17 +511,7 @@ where
     } else {
         split_publishable_prose(&content, effective_fragment_count)
     };
-    let mut validation = validate_candidate(
-        &content,
-        &targets,
-        &fragments,
-        provider_mode,
-        tier,
-        hard_minimum,
-        runtime_safety_maximum,
-        &calibration,
-        enforce_length,
-    );
+    let mut validation = validate_candidate(&content, &targets, &fragments, provider_mode, tier);
     annotate_completion(&mut validation, &completion, initial_output_budget);
     let initial_prose_usage = completion.get("usage").cloned().unwrap_or(Value::Null);
     let initial_truncated = validation["outputTruncated"] == true;
@@ -588,19 +523,12 @@ where
         session_id,
         initial_word_count,
         completion_tokens,
-        options,
-        &calibration,
+        tier,
     )
     .await?;
     let mut provider_attempts = 1u64;
-    let mut revision_applied = false;
-    let mut revision_completion = Value::Null;
-    let mut revision_completions = Vec::new();
-    // A failed completion is recoverable independently of the author's length
-    // preference. Share a single retry with optional length correction.
     let recovering_output = initial_truncated || content.trim().is_empty();
-    let revision_limit = usize::from(enforce_length || recovering_output);
-    for attempt in 1..=revision_limit {
+    if recovering_output {
         if cancellation.is_cancelled() {
             emit_story_accounting(
                 sender,
@@ -609,7 +537,6 @@ where
                 session_id,
                 tier,
                 provider_mode,
-                enforce_length,
                 provider_attempts,
             )
             .await?;
@@ -622,49 +549,22 @@ where
             )
             .await;
         }
-        let current_count = visible_character_count(&content);
-        let current_truncated = validation["outputTruncated"] == true;
-        if validation["passed"] == true
-            || !(current_truncated
-                || content.trim().is_empty()
-                || (validation["structurePassed"] == true
-                    && validation["machineQualityPassed"] == true
-                    && (validation["hardMinimumPassed"] == false
-                        || validation["runtimeSafetyExceeded"] == true)))
-        {
-            break;
-        }
-        emit(sender, trace_events, "TurnPhase", json!({
-            "phase": "length_revision", "label": if recovering_output { "正在恢复未完成的正文" } else { "正在修订章节篇幅" },
-            "detail": if recovering_output { "上次未返回完整正文，将增加输出预算重新生成一次；这会额外调用模型，目标字数保持不变。".to_owned() } else { format!("当前 {current_count} 字，要求 {hard_minimum}～{runtime_safety_maximum} 字；第 {attempt}/{revision_limit} 次修订。") },
-            "status": "running"
-        }), trace_id, session_id).await?;
-        let target = ((calibration.preferred_minimum + calibration.preferred_maximum) / 2)
-            .clamp(hard_minimum, runtime_safety_maximum);
-        // Empty or truncated prose needs output room, not a lower reasoning level.
-        let revision_output_budget = if current_truncated || content.trim().is_empty() {
-            (initial_output_budget * 2).min(65_536)
-        } else {
-            initial_output_budget
-        };
-        provider_request["maxOutputTokens"] = json!(revision_output_budget);
-        let messages = provider_request["messages"]
-            .as_array_mut()
-            .expect("completion messages");
-        messages.truncate(2);
-        // A truncated prefix is not a finished draft to extend. Regenerate from
-        // the original sources so two alternative endings cannot be spliced.
-        if !recovering_output {
-            messages.extend([
-            json!({"role": "assistant", "content": content}),
-            json!({"role": "user", "content": format!(
-                "请修订上面的完整章节：当前 {current_count} 字，目标约 {target} 字，接受范围为 {hard_minimum}–{runtime_safety_maximum} 字（正文非空白字符，含标点）。{}保持既有事实和结尾落点，返回完整正文，不要只返回补充段落或说明。",
-                if current_count > runtime_safety_maximum { "删除重复描写与冗余过渡，保留关键行动和人物反应。" } else { "充分展开已有冲突中的行动、对话反应和决定的后果，避免重复或无关支线凑字。" },
-            )}),
-            ]);
-        }
+        emit(
+            sender,
+            trace_events,
+            "TurnPhase",
+            json!({
+                "phase": "story_output_recovery", "label": "正在恢复未完成的正文",
+                "detail": "上次没有返回完整正文，将使用更大的输出预算重新生成一次。",
+                "status": "running", "providerAttempts": 1
+            }),
+            trace_id,
+            session_id,
+        )
+        .await?;
+        provider_request["maxOutputTokens"] = json!(STORY_OUTPUT_RECOVERY_TOKEN_BUDGET);
         provider_attempts += 1;
-        let revision = complete(provider_request.clone()).await;
+        let recovery = complete(provider_request.clone()).await;
         if cancellation.is_cancelled() {
             emit_story_accounting(
                 sender,
@@ -673,7 +573,6 @@ where
                 session_id,
                 tier,
                 provider_mode,
-                enforce_length,
                 provider_attempts,
             )
             .await?;
@@ -691,15 +590,15 @@ where
             trace_events,
             "StoryProviderAttempt",
             json!({
-                "purpose": "story_length_revision", "attempt": attempt,
-                "outcome": if revision.is_ok() { "success" } else { "error" },
+                "purpose": "story_output_recovery", "attempt": 2,
+                "outcome": if recovery.is_ok() { "success" } else { "error" },
                 "retryScheduled": false,
             }),
             trace_id,
             session_id,
         )
         .await?;
-        match revision {
+        match recovery {
             Ok(value) => {
                 let revised = value["content"].as_str().unwrap_or_default().to_owned();
                 let revised_fragments = if effective_fragment_count == 1 {
@@ -707,63 +606,24 @@ where
                 } else {
                     split_publishable_prose(&revised, effective_fragment_count)
                 };
-                let mut revised_validation = validate_candidate(
-                    &revised,
-                    &targets,
-                    &revised_fragments,
-                    provider_mode,
-                    tier,
-                    hard_minimum,
-                    runtime_safety_maximum,
-                    &calibration,
-                    enforce_length,
+                let mut revised_validation =
+                    validate_candidate(&revised, &targets, &revised_fragments, provider_mode, tier);
+                annotate_completion(
+                    &mut revised_validation,
+                    &value,
+                    STORY_OUTPUT_RECOVERY_TOKEN_BUDGET,
                 );
-                annotate_completion(&mut revised_validation, &value, revision_output_budget);
-                revision_completion = json!({"attempt": attempt, "inputWordCount": current_count, "wordCount": visible_character_count(&revised), "outputTruncated": revised_validation["outputTruncated"], "finishReason": revised_validation["finishReason"], "responseStatus": revised_validation["responseStatus"], "completionTokens": revised_validation["completionTokens"], "maxOutputTokens": revision_output_budget, "applied": false});
-                revision_completion["usage"] = value.get("usage").cloned().unwrap_or(Value::Null);
-                revision_completion["responseMetadata"] =
-                    value.get("metadata").cloned().unwrap_or(Value::Null);
-                let distance = |text: &str| {
-                    let count = visible_character_count(text);
-                    hard_minimum.saturating_sub(count)
-                        + count.saturating_sub(runtime_safety_maximum)
-                };
-                if revised_validation["structurePassed"] == true
-                    && revised_validation["machineQualityPassed"] == true
-                    && (revised_validation["outputTruncated"] != true
-                        || current_truncated
-                        || content.trim().is_empty())
-                    && (current_truncated
-                        || content.trim().is_empty()
-                        || distance(&revised) <= distance(&content))
-                {
+                if revised_validation["passed"] == true {
                     content = revised;
                     fragments = revised_fragments;
                     validation = revised_validation;
-                    revision_applied = true;
-                    revision_completion["applied"] = json!(true);
                 } else {
-                    let retained = "初稿";
-                    validation["message"] = if revised_validation["outputTruncated"] == true {
-                        json!(format!(
-                            "修订输出不完整，已保留{retained}，未写入章节文件。"
-                        ))
-                    } else {
-                        json!(format!(
-                            "篇幅修订未返回更合适的正文，已保留{retained}，未写入章节文件。"
-                        ))
-                    };
+                    validation["message"] = revised_validation["message"].clone();
                 }
-                revision_completions.push(revision_completion.clone());
             }
             Err(error) => {
-                let retained = "初稿";
-                validation["message"] = json!(format!(
-                    "篇幅修订请求失败，已保留{retained}，未写入章节文件：{error:#}"
-                ));
-                revision_completion = json!({"attempt": attempt, "inputWordCount": current_count, "error": format!("{error:#}"), "applied": false});
-                revision_completions.push(revision_completion.clone());
-                break;
+                validation["message"] =
+                    json!(format!("正文恢复请求失败，未写入章节文件：{error:#}"));
             }
         }
     }
@@ -772,23 +632,7 @@ where
     validation["initialOutputTruncated"] = json!(initial_truncated);
     validation["initialMaxOutputTokens"] = json!(initial_output_budget);
     validation["providerCalls"] = json!(provider_attempts);
-    validation["lengthRevisionCalls"] = json!(provider_attempts - 1);
-    validation["revisionApplied"] = json!(revision_applied);
-    validation["revisionCompletion"] = revision_completion;
-    validation["revisionCompletions"] = json!(revision_completions);
-    validation["lengthRevisionLimit"] = json!(revision_limit);
     validation["outputRecovery"] = json!(recovering_output && provider_attempts > 1);
-    validation["callAccounting"] = json!({"lengthRevisionCalls": provider_attempts - 1});
-    let precision_achieved = validation.get("tierHit").and_then(Value::as_bool);
-    if let Some(object) = validation.as_object_mut() {
-        object.insert("exact".into(), json!(enforce_length));
-        object.insert("preciseWordCountEnabled".into(), json!(enforce_length));
-        object.insert("chapterWordCountTarget".into(), json!(chapter_target));
-        object.insert(
-            "precisionAchieved".into(),
-            json!(enforce_length.then_some(precision_achieved).flatten()),
-        );
-    }
     if !validation
         .get("passed")
         .and_then(Value::as_bool)
@@ -810,7 +654,6 @@ where
             session_id,
             tier,
             provider_mode,
-            enforce_length,
             provider_attempts,
         )
         .await?;
@@ -853,7 +696,6 @@ where
             session_id,
             tier,
             provider_mode,
-            enforce_length,
             provider_attempts,
         )
         .await?;
@@ -897,7 +739,6 @@ where
             session_id,
             tier,
             provider_mode,
-            enforce_length,
             provider_attempts,
         )
         .await?;
@@ -940,7 +781,6 @@ where
             session_id,
             tier,
             provider_mode,
-            enforce_length,
             provider_attempts,
         )
         .await?;
@@ -1129,26 +969,72 @@ where
         )
         .await?;
     }
-    let tier_hit = (calibration.preferred_minimum..=calibration.preferred_maximum)
-        .contains(&actual_word_count);
-    if chapter_target.is_none() && provider_attempts == 1 {
-        record_tier_sample(
-            workspace,
-            tier,
-            CalibrationSampleInput {
-                provider: &identity.id,
-                model: &identity.model,
-                actual_word_count,
-                tier_hit,
-                structure_passed: true,
-                machine_quality_passed: true,
-                logical_prose_calls: 1,
-                completion_tokens,
-                duration_ms: Some(draft_duration_ms),
-                trace_id,
-            },
-        )?;
-    }
+    let knowledge_sync_started = Instant::now();
+    emit(
+        sender,
+        trace_events,
+        "TurnPhase",
+        json!({
+            "phase": "story_knowledge_sync",
+            "label": "同步知识图谱",
+            "status": "running",
+            "detail": "根据已保存正文和可核验的续写观察更新本地知识图谱。",
+            "providerAttempts": 0,
+        }),
+        trace_id,
+        session_id,
+    )
+    .await?;
+    let (knowledge_status, knowledge_detail, knowledge_payload, knowledge_note) =
+        match coomi_services::StorydexKnowledge::new(workspace)
+            .and_then(|knowledge| knowledge.sync(false))
+        {
+            Ok(payload) => {
+                let revision = payload["knowledgeRevision"].as_u64().unwrap_or_default();
+                let observation_count = payload["sourceStats"]["continuityObservations"]
+                    .as_u64()
+                    .unwrap_or_default();
+                let detail = if payload["noChanges"] == true {
+                    format!(
+                        "知识图谱已是最新，版本 {revision}，可核验剧情观察 {observation_count} 条。"
+                    )
+                } else {
+                    format!(
+                        "知识图谱已更新到版本 {revision}，可核验剧情观察 {observation_count} 条。"
+                    )
+                };
+                ("success", detail.clone(), payload, format!("\n{detail}"))
+            }
+            Err(error) => {
+                let detail = format!("正文已保存，知识图谱未更新：{error:#}");
+                (
+                    "warning",
+                    detail.clone(),
+                    Value::Null,
+                    format!("\n{detail}"),
+                )
+            }
+        };
+    emit(
+        sender,
+        trace_events,
+        "TurnPhase",
+        json!({
+            "phase": "story_knowledge_sync",
+            "label": "知识图谱",
+            "status": knowledge_status,
+            "detail": knowledge_detail,
+            "providerAttempts": 0,
+            "elapsedMs": knowledge_sync_started.elapsed().as_millis(),
+            "knowledgeRevision": knowledge_payload["knowledgeRevision"],
+            "graphChecksum": knowledge_payload["graphChecksum"],
+            "changedSourcePaths": knowledge_payload["changedSourcePaths"],
+            "continuityObservationCount": knowledge_payload["sourceStats"]["continuityObservations"],
+        }),
+        trace_id,
+        session_id,
+    )
+    .await?;
     emit(
         sender,
         trace_events,
@@ -1165,7 +1051,6 @@ where
         session_id,
         tier,
         provider_mode,
-        enforce_length,
         provider_attempts,
     )
     .await?;
@@ -1174,7 +1059,7 @@ where
         trace_events,
         "TextChunk",
         json!({
-            "content": format!("{}{craft_note}{continuity_note}", completion_reply(&relative_targets[0], actual_word_count, options)),
+            "content": format!("{}{craft_note}{continuity_note}{knowledge_note}", completion_reply(&relative_targets[0], actual_word_count, options)),
             "path": relative_targets[0].clone(),
             "writtenPaths": relative_targets.clone(),
             "providerMode": provider_mode,
@@ -1198,10 +1083,6 @@ where
             "retainedWordCount": 0,
             "resultingWordCount": actual_word_count,
             "finalWordCount": actual_word_count,
-            "tierHit": tier_hit,
-            "chapterWordCountTarget": chapter_target,
-            "preciseWordCountEnabled": enforce_length,
-            "precisionAchieved": enforce_length.then_some(tier_hit),
         }),
         trace_id,
         session_id,
@@ -1210,7 +1091,7 @@ where
     Ok(StoryGenerationOutcome {
         terminal_event: "AgentCompleted".to_owned(),
         reply: format!(
-            "{}{craft_note}{continuity_note}",
+            "{}{craft_note}{continuity_note}{knowledge_note}",
             completion_reply(&relative_targets[0], actual_word_count, options)
         ),
     })
@@ -1370,11 +1251,8 @@ async fn emit_story_draft_measured(
     session_id: &str,
     word_count: usize,
     completion_tokens: Option<u64>,
-    options: &StoryGenerationOptions,
-    calibration: &ShortCalibrationSummary,
+    tier: &str,
 ) -> Result<()> {
-    let tier_hit =
-        (calibration.preferred_minimum..=calibration.preferred_maximum).contains(&word_count);
     emit(
         sender,
         trace_events,
@@ -1388,13 +1266,8 @@ async fn emit_story_draft_measured(
             "wordCountScope": "candidate",
             "actualWordCount": word_count,
             "resultingWordCount": word_count,
-            "chapterLengthTier": options.chapter_length_tier,
-            "chapterWordCountTarget": options.chapter_word_count_target,
-            "preciseWordCountEnabled": options.precise_word_count_enabled,
-            "tierHit": tier_hit,
-            "tierDeviation": tier_deviation(word_count, calibration),
+            "chapterLengthTier": tier,
             "machineQualityPassed": true,
-            "calibrationStatus": calibration.status,
         }),
         trace_id,
         session_id,
@@ -1402,7 +1275,7 @@ async fn emit_story_draft_measured(
     .await
 }
 
-/// Count the initial request and bounded length revisions separately.
+/// Count prose generation, output recovery, and supporting model calls.
 #[allow(clippy::too_many_arguments)]
 async fn emit_story_accounting(
     sender: &mpsc::Sender<String>,
@@ -1411,7 +1284,6 @@ async fn emit_story_accounting(
     session_id: &str,
     tier: &str,
     provider_mode: &str,
-    precise_word_count_enabled: bool,
     provider_attempts: u64,
 ) -> Result<()> {
     let continuity_calls: u64 = trace_events
@@ -1426,6 +1298,7 @@ async fn emit_story_accounting(
             .filter_map(|(_, value)| value["providerAttempts"].as_u64())
             .sum()
     };
+    let output_recovery_calls = phase_calls("story_output_recovery");
     let craft_plan_calls = phase_calls("story_craft_plan");
     let craft_review_calls = phase_calls("story_craft_review");
     let craft_verify_calls = phase_calls("story_craft_verify");
@@ -1450,14 +1323,11 @@ async fn emit_story_accounting(
             "_type": "StoryCallAccounting",
             "_version": 1,
             "chapterLengthTier": tier,
-            "preciseWordCountEnabled": precise_word_count_enabled,
-            "asymmetricLengthEnabled": false,
             "logicalStoryCalls": provider_attempts,
             "providerAttempts": provider_attempts + continuity_calls + craft_plan_calls + craft_review_calls + craft_verify_calls + craft_revision_calls,
             "transportRetries": 0,
             "initialGenerationCalls": provider_attempts.min(1),
-            "lengthRevisionCalls": provider_attempts.saturating_sub(1),
-            "secondDraftCalls": 0,
+            "outputRecoveryCalls": output_recovery_calls,
             "nonProseCalls": non_prose_calls,
             "contractViolations": [],
             "providerMode": provider_mode,
@@ -1540,17 +1410,12 @@ pub(crate) fn plan_create_new_targets(
     Ok(targets)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_candidate(
     content: &str,
     targets: &[PathBuf],
     fragments: &[String],
     provider_mode: &str,
     tier: &str,
-    hard_minimum: usize,
-    runtime_safety_maximum: usize,
-    calibration: &ShortCalibrationSummary,
-    enforce_length: bool,
 ) -> Value {
     let count = visible_character_count(content);
     let fragment_count = targets.len();
@@ -1586,10 +1451,7 @@ fn validate_candidate(
                     .is_some_and(|name| !name.eq_ignore_ascii_case("README.md"))
         })
         && fragments.iter().all(|fragment| !fragment.trim().is_empty());
-    let passed = structure_passed
-        && (!enforce_length || (hard_minimum..=runtime_safety_maximum).contains(&count))
-        && quality_issues.is_empty();
-    let tier_hit = (calibration.preferred_minimum..=calibration.preferred_maximum).contains(&count);
+    let passed = structure_passed && quality_issues.is_empty();
     let target_paths = targets
         .iter()
         .map(|target| target.to_string_lossy().into_owned())
@@ -1615,7 +1477,6 @@ fn validate_candidate(
         "status": if passed { "success" } else { "error" },
         "algorithm": "storydex_visible_characters_v1",
         "countingRule": STORY_COUNTING_RULE,
-        "exact": false,
         "fragmentCount": fragment_count,
         "expectedFragmentCount": fragment_count,
         "actualFragmentCount": fragments.len(),
@@ -1624,15 +1485,7 @@ fn validate_candidate(
         "retainedWordCount": 0,
         "resultingWordCount": count,
         "chapterLengthTier": tier,
-        "tierHit": tier_hit,
-        "tierDeviation": tier_deviation(count, calibration),
         "wordCountScope": "candidate",
-        "preferredMinimum": calibration.preferred_minimum,
-        "preferredMaximum": calibration.preferred_maximum,
-        "hardMinimum": hard_minimum,
-        "hardMinimumPassed": count >= hard_minimum,
-        "runtimeSafetyMaximum": runtime_safety_maximum,
-        "runtimeSafetyExceeded": count > runtime_safety_maximum,
         "structurePassed": structure_passed,
         "qualityPassed": quality_issues.is_empty(),
         "machineQualityPassed": quality_issues.is_empty(),
@@ -1641,28 +1494,18 @@ fn validate_candidate(
         "contractViolations": [],
         "initialWordCount": count,
         "finalWordCount": 0,
-        "normalBandPassed": tier_hit,
-        "precisionAchieved": null,
         "providerMode": provider_mode,
         "targetPath": target_paths.first().cloned().unwrap_or_default(),
         "targetPaths": target_paths,
         "fragments": fragment_validation,
         "writeToolApplied": false,
         "writtenPaths": [],
-        "message": if passed && !enforce_length { "正文基础检查已通过，篇幅仅作参考。".to_owned() }
-            else if passed { "字数与正文基础检查已通过。".to_owned() }
-            else if !structure_passed || !quality_issues.is_empty() { "正文未通过章节结构或质量检查，未写入章节文件。".to_owned() }
-            else { format!("正文 {count} 字，要求 {hard_minimum}～{runtime_safety_maximum} 字，未写入章节文件。") },
+        "message": if passed {
+            "正文基础检查已通过，篇幅按档位提示自然展开。"
+        } else {
+            "正文未通过章节结构或基础内容检查，未写入章节文件。"
+        },
     })
-}
-
-fn tier_bounds(tier: &str) -> Result<(usize, usize)> {
-    match tier {
-        "short" => Ok((SHORT_HARD_MINIMUM, SHORT_RUNTIME_MAXIMUM)),
-        "medium" => Ok((MEDIUM_HARD_MINIMUM, MEDIUM_RUNTIME_MAXIMUM)),
-        "long" => Ok((LONG_HARD_MINIMUM, LONG_RUNTIME_MAXIMUM)),
-        _ => bail!("unsupported story length tier {tier}"),
-    }
 }
 
 fn visible_character_count(content: &str) -> usize {
@@ -1786,20 +1629,6 @@ fn ensure_story_targets_are_authorized(
     Ok(())
 }
 
-fn tier_deviation(count: usize, calibration: &ShortCalibrationSummary) -> &'static str {
-    if count < calibration.preferred_minimum {
-        "below_preferred"
-    } else if count > calibration.preferred_maximum {
-        "above_preferred"
-    } else {
-        "in_preferred"
-    }
-}
-
-fn precise_word_count_bounds(target: usize) -> (usize, usize) {
-    ((target * 9).div_ceil(10), target * 11 / 10)
-}
-
 fn serialized_story_content(content: &str) -> String {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let normalized = normalized.trim_end_matches('\n');
@@ -1819,14 +1648,10 @@ fn completion_reply(
         .parent()
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    let length_notice = if options.precise_word_count_enabled {
-        "字数检查已通过".to_owned()
-    } else if let Some(target) = options.chapter_word_count_target {
-        format!("参考目标约 {target} 字")
-    } else {
-        format!("参考{}档篇幅", tier_label(&options.chapter_length_tier))
-    };
-    format!("章节已写入 {chapter_path}，本次续写 {word_count} 字，{length_notice}。")
+    format!(
+        "章节已写入 {chapter_path}，本次续写 {word_count} 字，按{}档篇幅提示生成。",
+        tier_label(&options.chapter_length_tier)
+    )
 }
 
 fn tier_label(tier: &str) -> &'static str {
@@ -1841,13 +1666,13 @@ fn tier_label(tier: &str) -> &'static str {
 fn tier_prompt(tier: &str) -> &'static str {
     match tier {
         "short" => {
-            "篇幅档位为短。用短章规模完成本章核心推进，保持剧情完整并自然收束；既定事件、人物事实和叙事节奏优先。"
+            "篇幅档位为短。从本轮关键行动或对话切入，集中写人物的一次选择及其直接后果。前情、路程和手续一句带过，已经写明的情绪只在改变行动时再提。写到作者指定的落点就收笔，把后续调查、解释和新场景留给下一章。"
         }
         "medium" => {
-            "篇幅档位为中。用常规章节规模完整展开本章主要推进，按剧情需要自然组织场景；既定事件、人物事实和叙事节奏优先。"
+            "篇幅档位为中。展开本章主要任务或交锋，写清谁因何行动、对方如何回应、人物因此如何调整，以及最后局面有何变化。次要过程简述，停在作者指定的落点。"
         }
         "long" => {
-            "篇幅档位为长。用长章规模充分展开本章重要推进，按剧情需要容纳多个场景或线索；既定事件、人物事实和叙事节奏优先。"
+            "篇幅档位为长。把本轮事件中真正影响结果的几步展开：人物遇到什么阻力，怎样因对方的反应改变做法，选择又给彼此留下什么后果。场景之间由前一场的决定引出下一场，在作者指定的落点内写足余波。同一发现、回忆或动作已经起过作用，就把笔墨交给新的变化。"
         }
         _ => "",
     }
@@ -2060,7 +1885,7 @@ mod tests {
                 .expect("call accounting")
                 .1;
             assert_eq!(accounting["providerAttempts"], calls, "{scenario}");
-            assert_eq!(accounting["lengthRevisionCalls"], 0);
+            assert_eq!(accounting["outputRecoveryCalls"], 0);
             for removed_phase in [
                 "story_craft_review",
                 "story_craft_revision",
@@ -2236,7 +2061,7 @@ mod tests {
                 .expect("accounting")
                 .1;
             assert_eq!(accounting["providerAttempts"], calls);
-            assert_eq!(accounting["lengthRevisionCalls"], 0);
+            assert_eq!(accounting["outputRecoveryCalls"], 0);
             if scenario == "success" {
                 let phase = &events
                     .iter()
@@ -2262,14 +2087,6 @@ mod tests {
     }
     use tempfile::tempdir;
 
-    fn cold_start_calibration() -> ShortCalibrationSummary {
-        ShortCalibrationSummary {
-            status: "cold_start".to_owned(),
-            preferred_minimum: 1_000,
-            preferred_maximum: 3_000,
-        }
-    }
-
     fn story_request(tier: &str) -> (ChatStreamRequest, StoryGenerationOptions) {
         let payload = serde_json::from_value(json!({
             "prompt": format!("generate a {tier} chapter"),
@@ -2283,8 +2100,6 @@ mod tests {
         let options = StoryGenerationOptions {
             fragment_count: 1,
             chapter_length_tier: tier.to_owned(),
-            chapter_word_count_target: None,
-            precise_word_count_enabled: false,
             continuity_tracking_enabled: false,
             story_craft_enabled: false,
             chapter_template_id: "default_chapter_directory".to_owned(),
@@ -2300,149 +2115,71 @@ mod tests {
         }
     }
 
-    fn validate_single_candidate(
-        prose: &str,
-        target: &Path,
-        tier: &str,
-        hard_minimum: usize,
-        runtime_safety_maximum: usize,
-        calibration: &ShortCalibrationSummary,
-    ) -> Value {
+    fn validate_single_candidate(prose: &str, target: &Path, tier: &str) -> Value {
         validate_candidate(
             prose,
             &[target.to_path_buf()],
             &[prose.to_owned()],
             "replay",
             tier,
-            hard_minimum,
-            runtime_safety_maximum,
-            calibration,
-            true,
         )
     }
 
     #[test]
-    fn short_validation_counts_non_whitespace_unicode_characters() {
+    fn all_length_tiers_accept_complete_short_and_long_prose() {
         let directory = tempdir().expect("tempdir");
         let target = directory
             .path()
             .join("chapters")
             .join("第1章 未命名")
             .join("001.md");
-        let prose = "界".repeat(SHORT_HARD_MINIMUM);
-        let validation = validate_single_candidate(
-            &prose,
-            &target,
-            "short",
-            SHORT_HARD_MINIMUM,
-            SHORT_RUNTIME_MAXIMUM,
-            &cold_start_calibration(),
-        );
-        assert_eq!(validation["actualWordCount"], SHORT_HARD_MINIMUM);
-        assert_eq!(validation["passed"], true);
-        assert_eq!(validation["providerMode"], "replay");
+        for tier in ["short", "medium", "long"] {
+            let short = validate_single_candidate("林岚收起钥匙，答应天亮前回来。", &target, tier);
+            let long = validate_single_candidate(&"完整场景。".repeat(12_000), &target, tier);
+            assert_eq!(short["passed"], true, "{tier}");
+            assert_eq!(long["passed"], true, "{tier}");
+            assert_eq!(short["chapterLengthTier"], tier);
+            assert_eq!(long["chapterLengthTier"], tier);
+        }
     }
 
     #[test]
-    fn precise_word_count_bounds_round_inward() {
-        assert_eq!(precise_word_count_bounds(101), (91, 111));
-        assert_eq!(precise_word_count_bounds(4_200), (3_780, 4_620));
-    }
-
-    #[test]
-    fn short_validation_rejects_wrappers_and_runaway_output() {
+    fn chapter_validation_rejects_wrappers_but_has_no_length_ceiling() {
         let directory = tempdir().expect("tempdir");
         let target = directory
             .path()
             .join("chapters")
             .join("第1章 未命名")
             .join("001.md");
-        let wrapped = format!("```\n{}\n```", "a".repeat(SHORT_HARD_MINIMUM));
+        let wrapped = "```\n完整正文。\n```";
         assert_eq!(
-            validate_single_candidate(
-                &wrapped,
-                &target,
-                "short",
-                SHORT_HARD_MINIMUM,
-                SHORT_RUNTIME_MAXIMUM,
-                &cold_start_calibration(),
-            )["passed"],
+            validate_single_candidate(wrapped, &target, "short")["passed"],
             false
         );
-        let runaway = "a".repeat(SHORT_RUNTIME_MAXIMUM + 1);
+        let long_prose = "连贯正文。".repeat(20_000);
         assert_eq!(
-            validate_single_candidate(
-                &runaway,
-                &target,
-                "short",
-                SHORT_HARD_MINIMUM,
-                SHORT_RUNTIME_MAXIMUM,
-                &cold_start_calibration(),
-            )["passed"],
-            false
+            validate_single_candidate(&long_prose, &target, "short")["passed"],
+            true
         );
     }
 
     #[test]
-    fn tier_bounds_match_python_story_length_policy() {
-        assert_eq!(tier_bounds("short").expect("short"), (700, 4_000));
-        assert_eq!(tier_bounds("medium").expect("medium"), (1_800, 7_200));
-        assert_eq!(tier_bounds("long").expect("long"), (2_500, 9_000));
-        assert!(tier_bounds("unknown").is_err());
-    }
-
-    #[test]
-    fn tier_prompts_are_explicit_for_live_medium_and_long_generation() {
-        assert!(tier_prompt("medium").contains("篇幅档位为中"));
-        assert!(tier_prompt("long").contains("篇幅档位为长"));
-        assert!(tier_prompt("short").contains("篇幅档位为短"));
-    }
-
-    #[test]
-    fn medium_and_long_validation_use_their_own_write_gates() {
-        let directory = tempdir().expect("tempdir");
-        let target = directory
-            .path()
-            .join("chapters")
-            .join("第1章 未命名")
-            .join("001.md");
-        let calibration = cold_start_calibration();
-
-        let medium = "中".repeat(MEDIUM_HARD_MINIMUM);
-        let medium_validation = validate_single_candidate(
-            &medium,
-            &target,
-            "medium",
-            MEDIUM_HARD_MINIMUM,
-            MEDIUM_RUNTIME_MAXIMUM,
-            &calibration,
-        );
-        assert_eq!(medium_validation["passed"], true);
-        assert_eq!(medium_validation["chapterLengthTier"], "medium");
-        assert_eq!(medium_validation["hardMinimum"], MEDIUM_HARD_MINIMUM);
-
-        let long = "长".repeat(LONG_RUNTIME_MAXIMUM + 1);
-        let long_validation = validate_single_candidate(
-            &long,
-            &target,
-            "long",
-            LONG_HARD_MINIMUM,
-            LONG_RUNTIME_MAXIMUM,
-            &calibration,
-        );
-        assert_eq!(long_validation["passed"], false);
-        assert_eq!(long_validation["runtimeSafetyExceeded"], true);
+    fn length_tier_prompts_are_qualitative() {
+        for (tier, phrase) in [
+            ("short", "篇幅档位为短"),
+            ("medium", "篇幅档位为中"),
+            ("long", "篇幅档位为长"),
+        ] {
+            let prompt = tier_prompt(tier);
+            assert!(prompt.contains(phrase));
+            assert!(!prompt.chars().any(|character| character.is_ascii_digit()));
+        }
     }
 
     #[tokio::test]
     async fn medium_story_events_keep_the_selected_tier() {
         let (sender, mut receiver) = mpsc::channel(4);
         let mut events = Vec::new();
-        let calibration = ShortCalibrationSummary {
-            status: "cold_start".to_owned(),
-            preferred_minimum: 2_200,
-            preferred_maximum: 5_000,
-        };
         emit_story_draft_measured(
             &sender,
             &mut events,
@@ -2450,8 +2187,7 @@ mod tests {
             "session-medium",
             2_800,
             Some(1_200),
-            &story_request("medium").1,
-            &calibration,
+            "medium",
         )
         .await
         .expect("draft event");
@@ -2462,7 +2198,6 @@ mod tests {
             "session-medium",
             "medium",
             "replay",
-            false,
             1,
         )
         .await
@@ -2474,7 +2209,6 @@ mod tests {
             "session-precise",
             "medium",
             "replay",
-            true,
             1,
         )
         .await
@@ -2484,8 +2218,10 @@ mod tests {
         assert_eq!(events[0].1["chapterLengthTier"], "medium");
         assert_eq!(events[1].0, "StoryCallAccounting");
         assert_eq!(events[1].1["chapterLengthTier"], "medium");
-        assert_eq!(events[1].1["preciseWordCountEnabled"], false);
-        assert_eq!(events[2].1["preciseWordCountEnabled"], true);
+        assert!(events[0].1.get("chapterWordCountTarget").is_none());
+        assert!(events[0].1.get("tierHit").is_none());
+        assert_eq!(events[1].1["outputRecoveryCalls"], 0);
+        assert!(events[1].1.get("preciseWordCountEnabled").is_none());
         assert!(receiver.recv().await.expect("draft SSE").contains("medium"));
         assert!(
             receiver
@@ -2497,7 +2233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chapter_completion_receives_real_context_in_both_draft_and_revision_requests() {
+    async fn chapter_completion_receives_context_and_ignores_legacy_word_targets() {
         let directory = tempdir().expect("workspace");
         let workspace = directory
             .path()
@@ -2523,31 +2259,49 @@ mod tests {
             None,
         )
         .expect("context test fixture");
-        let (mut payload, mut options) = story_request("short");
+        let (mut payload, options) = story_request("short");
         payload.prompt = "林岚启航，继续下一章。".into();
         payload.compiled_preset = Some("PRESET: 使用克制的中文叙述。".into());
-        options.precise_word_count_enabled = true;
-        options.chapter_word_count_target = Some(2000);
         let (sender, _receiver) = mpsc::channel(32);
         let mut events = Vec::new();
         let mut calls = 0;
         let outcome = run_create_new_with_completion(
-            &state, &payload, &options, &workspace, "trace", "session", &provider_identity(),
-            &crate::execution::ExecutionCancellation::default(), &sender, &mut events,
+            &state,
+            &payload,
+            &options,
+            &workspace,
+            "trace",
+            "session",
+            &provider_identity(),
+            &crate::execution::ExecutionCancellation::default(),
+            &sender,
+            &mut events,
             |request| {
                 calls += 1;
-                let system = request["messages"][0]["content"].as_str().expect("context test fixture");
-                let input = request["messages"][1]["content"].as_str().expect("context test fixture");
+                let system = request["messages"][0]["content"]
+                    .as_str()
+                    .expect("context test fixture");
+                let input = request["messages"][1]["content"]
+                    .as_str()
+                    .expect("context test fixture");
                 assert!(system.contains("PRESET: 使用克制的中文叙述"));
-                for fact in ["母亲已故", "父亲三十年前失踪", "林岚三十八岁", "林岚启航"] {
+                assert!(system.contains("篇幅档位为短"));
+                assert!(!system.contains("2000"));
+                for fact in ["母亲已故", "父亲三十年前失踪", "林岚三十八岁", "林岚启航"]
+                {
                     assert!(input.contains(fact), "missing {fact}");
                 }
                 assert_eq!(request["tools"], json!([]));
-                assert!(calls <= 2);
-                std::future::ready(Ok(json!({"content": "文".repeat(if calls == 1 { 1000 } else { 2000 }), "providerMode": "replay"})))
+                assert_eq!(request["maxOutputTokens"], STORY_OUTPUT_TOKEN_BUDGET);
+                assert_eq!(calls, 1);
+                std::future::ready(Ok(
+                    json!({"content": "文".repeat(1000), "providerMode": "replay"}),
+                ))
             },
-        ).await.expect("context test fixture");
-        assert_eq!(calls, 2);
+        )
+        .await
+        .expect("context test fixture");
+        assert_eq!(calls, 1);
         assert_eq!(outcome.terminal_event, "AgentCompleted");
         assert!(workspace.join("chapters/第2章 未命名/001.md").is_file());
         let reads = events
@@ -2587,8 +2341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guidance_only_keeps_complete_prose_regardless_of_length_without_revision() {
-        // Targeted and legacy tier-only callers both opt out of length gating.
+    async fn legacy_count_settings_do_not_change_the_prompt_or_write_gate() {
         for (target, count, finish_reason, valid, should_write) in [
             (Some(6000), 3201, "stop", true, true),
             (Some(3000), 50, "stop", true, true),
@@ -2607,8 +2360,17 @@ mod tests {
                 None,
             )
             .expect("state");
-            let (payload, mut options) = story_request("medium");
-            options.chapter_word_count_target = target;
+            let (payload, _) = story_request("medium");
+            let mut legacy_request = json!({
+                "chapterLengthTier": "medium", "preciseWordCountEnabled": true,
+                "continuityTrackingEnabled": false, "storyCraftEnabled": false,
+            });
+            if let Some(target) = target {
+                legacy_request["chapterWordCountTarget"] = json!(target);
+            }
+            let options = crate::chat::parse_story_generation(&legacy_request)
+                .expect("valid legacy options")
+                .expect("options");
             let cancellation = crate::execution::ExecutionCancellation::default();
             let (sender, _receiver) = mpsc::channel(32);
             let mut events = Vec::new();
@@ -2623,11 +2385,11 @@ mod tests {
                 &cancellation, &sender, &mut events,
                 |request| {
                     calls += 1;
-                    assert_eq!(calls, 1, "disabled length checks must not trigger another call");
+                    assert_eq!(calls, 1, "a complete candidate must not trigger a length revision");
                     let prompt = request["messages"][0]["content"].as_str().expect("prompt");
-                    if let Some(target) = target {
-                        assert!(prompt.contains(&format!("约 {target} 字")));
-                    }
+                    assert!(prompt.contains("篇幅档位为中"));
+                    assert!(!prompt.contains("3000"));
+                    assert!(!prompt.contains("6000"));
                     assert!(!prompt.contains("接受范围"));
                     assert!(!prompt.contains("每段约"));
                     std::future::ready(Ok(json!({"content": prose, "providerMode": "replay", "metadata": {"finishReason": finish_reason}})))
@@ -2638,11 +2400,10 @@ mod tests {
                 .find(|(name, _)| name == "StoryGenerationValidation")
                 .expect("validation")
                 .1;
-            assert_eq!(validation["lengthRevisionCalls"], 0);
-            assert_eq!(validation["lengthRevisionLimit"], 0);
-            assert_eq!(validation["preciseWordCountEnabled"], false);
-            assert_eq!(validation["chapterWordCountTarget"], json!(target));
-            assert_eq!(validation["precisionAchieved"], Value::Null);
+            assert_eq!(validation["providerCalls"], 1);
+            assert_eq!(validation["outputRecovery"], false);
+            assert!(validation.get("chapterWordCountTarget").is_none());
+            assert!(validation.get("preciseWordCountEnabled").is_none());
             assert_eq!(validation["writeToolApplied"], should_write);
             let path = workspace.join("chapters/第1章 未命名/001.md");
             assert_eq!(path.exists(), should_write);
@@ -2676,10 +2437,10 @@ mod tests {
     async fn length_revision_writes_only_valid_prose_and_keeps_failed_drafts() {
         for (initial_count, revision_result, should_write) in [
             (1679, Ok("修".repeat(2500)), true),
-            (1679, Ok("修".repeat(1700)), false),
+            (1679, Ok("修".repeat(1700)), true),
             (7300, Ok("修".repeat(2700)), true),
-            (1679, Ok("```invalid```".to_owned()), false),
-            (1679, Err("provider unavailable"), false),
+            (1679, Ok("```invalid```".to_owned()), true),
+            (1679, Err("provider unavailable"), true),
             (2500, Ok("unused".to_owned()), true),
         ] {
             let directory = tempdir().expect("workspace");
@@ -2694,8 +2455,6 @@ mod tests {
             .expect("state");
             let (payload, mut options) = story_request("medium");
             options.fragment_count = 1;
-            options.precise_word_count_enabled = true;
-            options.chapter_word_count_target = Some(2500);
             let cancellation = crate::execution::ExecutionCancellation::default();
             let (sender, _receiver) = mpsc::channel(32);
             let mut events = Vec::new();
@@ -2735,7 +2494,7 @@ mod tests {
             )
             .await
             .expect("generation");
-            let expected_calls = if initial_count == 2500 { 1 } else { 2 };
+            let expected_calls = 1;
             assert_eq!(calls, expected_calls);
             let accounting = &events
                 .iter()
@@ -2743,7 +2502,7 @@ mod tests {
                 .expect("accounting")
                 .1;
             assert_eq!(accounting["providerAttempts"], expected_calls);
-            assert_eq!(accounting["lengthRevisionCalls"], expected_calls - 1);
+            assert_eq!(accounting["outputRecoveryCalls"], 0);
             let validation = &events
                 .iter()
                 .find(|(name, _)| name == "StoryGenerationValidation")
@@ -2756,10 +2515,7 @@ mod tests {
                 .expect("measurement")
                 .1;
             assert_eq!(measurement["initialWordCount"], initial_count);
-            assert_eq!(
-                validation["callAccounting"]["lengthRevisionCalls"],
-                expected_calls - 1
-            );
+            assert!(validation.get("lengthRevisionCalls").is_none());
             assert_eq!(validation["writeToolApplied"], should_write);
             let target = workspace.join("chapters/第1章 未命名/001.md");
             assert_eq!(target.exists(), should_write);
@@ -2776,18 +2532,13 @@ mod tests {
                 );
             } else {
                 assert_eq!(outcome.terminal_event, "AgentError");
-                let expected = match &revision_result {
-                    Ok(text) if !text.contains("```") => text,
-                    _ => &initial,
-                };
-                assert!(outcome.reply.contains(expected));
-                assert!(events.iter().any(|(name, data)| name == "TextChunk" && data["content"] == outcome.reply));
+                unreachable!("all complete, non-empty candidates should be written");
             }
         }
     }
 
     #[tokio::test]
-    async fn precise_length_revision_keeps_the_explicit_target_and_fragment_structure() {
+    async fn legacy_exact_target_does_not_change_multi_fragment_generation() {
         let directory = tempdir().expect("workspace");
         let workspace = directory.path().canonicalize().expect("root");
         let state = AppState::with_paths(
@@ -2799,8 +2550,6 @@ mod tests {
         )
         .expect("state");
         let (payload, mut options) = story_request("short");
-        options.precise_word_count_enabled = true;
-        options.chapter_word_count_target = Some(2000);
         options.fragment_count = 2;
         let cancellation = crate::execution::ExecutionCancellation::default();
         let (sender, _receiver) = mpsc::channel(32);
@@ -2819,32 +2568,26 @@ mod tests {
             &mut events,
             |request| {
                 calls += 1;
-                let content = if calls == 1 {
-                    format!("{}\n\n{}", "初".repeat(700), "稿".repeat(700))
-                } else {
-                    assert!(
-                        request["messages"][3]["content"]
-                            .as_str()
-                            .expect("prompt")
-                            .contains("1800–2200")
-                    );
-                    format!("{}\n\n{}", "新".repeat(1000), "稿".repeat(1000))
-                };
+                assert_eq!(calls, 1);
+                let prompt = request["messages"][0]["content"].as_str().expect("prompt");
+                assert!(prompt.contains("篇幅档位为短"));
+                assert!(!prompt.contains("2000"));
+                let content = format!("{}\n\n{}", "初".repeat(700), "稿".repeat(700));
                 std::future::ready(Ok(json!({"content": content, "providerMode": "replay"})))
             },
         )
         .await
         .expect("generation");
         assert_eq!(outcome.terminal_event, "AgentCompleted");
-        assert_eq!(calls, 2);
+        assert_eq!(calls, 1);
         let validation = &events
             .iter()
             .find(|(name, _)| name == "StoryGenerationValidation")
             .expect("validation")
             .1;
-        assert_eq!(validation["precisionAchieved"], true);
-        assert_eq!(validation["chapterWordCountTarget"], 2000);
-        assert_eq!(validation["finalWordCount"], 2000);
+        assert!(validation.get("precisionAchieved").is_none());
+        assert!(validation.get("chapterWordCountTarget").is_none());
+        assert_eq!(validation["finalWordCount"], 1400);
         assert_eq!(
             validation["writtenPaths"].as_array().expect("paths").len(),
             2
@@ -2857,15 +2600,15 @@ mod tests {
                     )
                     .expect("disk")
                 ),
-                1000
+                700
             );
         }
     }
 
     #[test]
-    fn completion_limits_do_not_mistake_character_counts_for_tokens() {
-        assert_eq!(story_output_token_budget(3300, "high"), 39_368);
-        assert_eq!(story_output_token_budget(6600, "high"), 45_968);
+    fn completion_token_budget_is_independent_of_length_tier() {
+        assert_eq!(story_output_token_budget(), STORY_OUTPUT_TOKEN_BUDGET);
+        assert_eq!(STORY_OUTPUT_RECOVERY_TOKEN_BUDGET, 65_536);
         assert!(completion_is_truncated(
             &json!({"metadata": {"finishReason": "length"}}),
             100
@@ -2889,136 +2632,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn long_precise_chapters_revise_at_most_once_and_keep_the_best_draft() {
-        for (counts, last_reason, provider_error, should_write, retained_index) in [
-            (vec![3201, 5920], "stop", false, true, 1),
-            (vec![3201, 4319], "stop", false, false, 1),
-            (vec![3201, 6000], "length", false, false, 0),
-            (vec![3201, 0], "stop", true, false, 0),
-            (vec![3201, 3201], "stop", false, false, 1),
-            (vec![3201, 2500], "stop", false, false, 0),
-            (vec![0, 0], "stop", false, false, 0),
-            (vec![3201, 4319], "length", false, false, 0),
-        ] {
-            let directory = tempdir().expect("workspace");
-            let workspace = directory.path().canonicalize().expect("root");
-            let state = AppState::with_paths(
-                "token",
-                directory.path().join("home"),
-                directory.path().join("bridge"),
-                Some(workspace.clone()),
-                None,
-            )
-            .expect("state");
-            let (mut payload, mut options) = story_request("long");
-            payload.reasoning_effort = "high".to_owned();
-            options.precise_word_count_enabled = true;
-            options.chapter_word_count_target = Some(6000);
-            options.fragment_count = 2;
-            let cancellation = crate::execution::ExecutionCancellation::default();
-            let (sender, _receiver) = mpsc::channel(64);
-            let mut events = Vec::new();
-            let mut calls = 0;
-            let prose = |index: usize| {
-                if counts[index] == 0 {
-                    String::new()
-                } else {
-                    let count = counts[index];
-                    format!(
-                        "{}\n\n{}",
-                        ["初", "修", "终"][index].repeat(count / 2),
-                        ["初", "修", "终"][index].repeat(count - count / 2)
-                    )
-                }
-            };
-            let outcome = run_create_new_with_completion(
-                &state, &payload, &options, &workspace, "trace", "session", &provider_identity(),
-                &cancellation, &sender, &mut events,
-                |request| {
-                    let index = calls;
-                    calls += 1;
-                    assert!(calls <= 2, "strict length permits only one revision");
-                    assert_eq!(request["reasoningEffort"], "high");
-                    if index == 0 {
-                        let prompt = request["messages"][0]["content"].as_str().expect("prompt");
-                        assert!(prompt.contains("约 6000 字"));
-                        assert!(prompt.contains("5400—6600"));
-                        assert!(!prompt.contains("每段约"));
-                    } else if counts[0] > 0 {
-                        assert_eq!(request["messages"].as_array().expect("messages").len(), 4);
-                        assert_eq!(request["messages"][2]["content"], prose(index - 1));
-                        let prompt = request["messages"][3]["content"].as_str().expect("revision prompt");
-                        assert!(prompt.contains("5400–6600"));
-                    }
-                    std::future::ready(if provider_error && index == counts.len() - 1 {
-                        Err(anyhow::anyhow!("provider unavailable"))
-                    } else {
-                        Ok(json!({"content": prose(index), "providerMode": "replay", "metadata": {"finishReason": if index == counts.len() - 1 { last_reason } else { "stop" }}}))
-                    })
-                },
-            ).await.expect("generation");
-            assert_eq!(calls, counts.len());
-            let validation = &events
-                .iter()
-                .find(|(name, _)| name == "StoryGenerationValidation")
-                .expect("validation")
-                .1;
-            assert_eq!(validation["lengthRevisionLimit"], 1);
-            assert_eq!(validation["lengthRevisionCalls"], counts.len() - 1);
-            assert_eq!(
-                validation["revisionCompletions"]
-                    .as_array()
-                    .expect("attempts")
-                    .len(),
-                counts.len() - 1
-            );
-            let accounting = &events
-                .iter()
-                .find(|(name, _)| name == "StoryCallAccounting")
-                .expect("accounting")
-                .1;
-            assert_eq!(accounting["providerAttempts"], counts.len());
-            assert_eq!(accounting["lengthRevisionCalls"], counts.len() - 1);
-            let target = workspace.join("chapters/第1章 未命名/001.md");
-            assert_eq!(target.exists(), should_write);
-            if should_write {
-                let total: usize = (1..=2)
-                    .map(|part| {
-                        visible_character_count(
-                            &fs::read_to_string(
-                                workspace.join(format!("chapters/第1章 未命名/{part:03}.md")),
-                            )
-                            .expect("disk"),
-                        )
-                    })
-                    .sum();
-                assert_eq!(total, 5920);
-                assert_eq!(outcome.terminal_event, "AgentCompleted");
-            } else {
-                assert_eq!(outcome.terminal_event, "AgentError");
-                assert!(outcome.reply.contains(&prose(retained_index)));
-            }
-        }
-    }
+    async fn legacy_precise_settings_do_not_trigger_length_revisions() {
+        let directory = tempdir().expect("workspace");
+        let workspace = directory.path().canonicalize().expect("root");
+        let state = AppState::with_paths(
+            "token",
+            directory.path().join("home"),
+            directory.path().join("bridge"),
+            Some(workspace.clone()),
+            None,
+        )
+        .expect("state");
+        let (payload, options) = story_request("long");
+        let (sender, _receiver) = mpsc::channel(32);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let outcome = run_create_new_with_completion(
+            &state,
+            &payload,
+            &options,
+            &workspace,
+            "trace",
+            "session",
+            &provider_identity(),
+            &crate::execution::ExecutionCancellation::default(),
+            &sender,
+            &mut events,
+            |request| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                let system = request["messages"][0]["content"]
+                    .as_str()
+                    .expect("system prompt");
+                assert!(system.contains("篇幅档位为长"));
+                assert!(!system.contains("6000"));
+                assert!(!system.contains("接受范围"));
+                std::future::ready(Ok(
+                    json!({"content": "天亮前，林岚交出钥匙。", "providerMode": "replay"}),
+                ))
+            },
+        )
+        .await
+        .expect("generation");
 
+        assert_eq!(outcome.terminal_event, "AgentCompleted");
+        assert_eq!(calls, 1);
+        assert!(workspace.join("chapters/第1章 未命名/001.md").is_file());
+        let validation = events
+            .iter()
+            .find(|(name, _)| name == "StoryGenerationValidation")
+            .expect("validation")
+            .1
+            .clone();
+        assert_eq!(validation["passed"], true);
+        assert_eq!(validation["providerCalls"], 1);
+        assert!(validation.get("chapterWordCountTarget").is_none());
+        assert!(validation.get("preciseWordCountEnabled").is_none());
+        assert!(validation.get("hardMinimum").is_none());
+    }
     #[tokio::test]
-    async fn empty_and_truncated_chapters_have_one_recovery_attempt_and_never_write_fragments() {
-        // Initial count/reason, revision count/reason, write allowed, retained candidate.
-        for (
-            target_count,
-            initial_count,
-            initial_reason,
-            revised_count,
-            revised_reason,
-            writes,
-            retained,
-        ) in [
-            (3000, 0, "length", 3000, "stop", true, "修"),
-            (6000, 0, "length", 6000, "stop", true, "修"),
-            (3000, 0, "length", 0, "length", false, ""),
-            (3000, 3000, "length", 3000, "length", false, "修"),
-            (3000, 804, "stop", 1148, "length", false, "初"),
-            (3000, 1600, "stop", 800, "stop", false, "初"),
+    async fn output_recovery_uses_a_larger_token_budget_without_length_targets() {
+        for (initial, initial_reason, recovered, recovered_reason, should_write) in [
+            ("正文尚未结束", "length", "正文已经自然收束。", "stop", true),
+            ("", "stop", "恢复后的完整正文。", "stop", true),
+            ("正文尚未结束", "length", "仍然未结束", "length", false),
+            ("短章完整。", "stop", "unused", "stop", true),
         ] {
             let directory = tempdir().expect("workspace");
             let workspace = directory.path().canonicalize().expect("root");
@@ -3030,16 +2708,10 @@ mod tests {
                 None,
             )
             .expect("state");
-            let (mut payload, mut options) = story_request("medium");
-            payload.reasoning_effort = "high".to_owned();
-            options.precise_word_count_enabled = true;
-            options.chapter_word_count_target = Some(target_count);
-            options.fragment_count = 1;
-            let cancellation = crate::execution::ExecutionCancellation::default();
-            let (sender, _receiver) = mpsc::channel(64);
+            let (payload, options) = story_request("medium");
+            let (sender, _receiver) = mpsc::channel(32);
             let mut events = Vec::new();
             let mut calls = 0;
-            let mut initial_budget = 0;
             let outcome = run_create_new_with_completion(
                 &state,
                 &payload,
@@ -3048,187 +2720,76 @@ mod tests {
                 "trace",
                 "session",
                 &provider_identity(),
-                &cancellation,
+                &crate::execution::ExecutionCancellation::default(),
                 &sender,
                 &mut events,
                 |request| {
                     calls += 1;
-                    assert!(calls <= 2);
-                    assert_eq!(request["reasoningEffort"], "high");
-                    let budget = request["maxOutputTokens"].as_u64().expect("budget");
-                    assert!(budget > target_count * 3);
-                    let (content, reason) = if calls == 1 {
-                        initial_budget = budget;
-                        ("初".repeat(initial_count), initial_reason)
+                    let system = request["messages"][0]["content"].as_str().expect("system prompt");
+                    assert!(system.contains("篇幅档位为中"));
+                    assert!(!system.contains("3000"));
+                    let budget = request["maxOutputTokens"].as_u64().expect("output budget");
+                    if calls == 1 {
+                        assert_eq!(budget, STORY_OUTPUT_TOKEN_BUDGET);
+                        std::future::ready(Ok(json!({
+                            "content": initial,
+                            "providerMode": "replay",
+                            "metadata": {"finishReason": initial_reason},
+                            "usage": {"input_tokens": 111, "output_tokens": if initial_reason == "length" { budget } else { 50 }},
+                        })))
                     } else {
-                        if initial_reason == "length" {
-                            assert_eq!(budget, (initial_budget * 2).min(65_536));
-                        }
-                        ("修".repeat(revised_count), revised_reason)
-                    };
-                    std::future::ready(Ok(json!({
-                        "content": content, "providerMode": "replay",
-                        "metadata": {"finishReason": reason},
-                        "usage": {"input_tokens": calls * 111, "output_tokens": if reason == "length" { budget } else { 1000 }},
-                    })))
+                        assert_eq!(calls, 2);
+                        assert_eq!(budget, STORY_OUTPUT_RECOVERY_TOKEN_BUDGET);
+                        assert_eq!(request["messages"].as_array().expect("messages").len(), 2);
+                        std::future::ready(Ok(json!({
+                            "content": recovered,
+                            "providerMode": "replay",
+                            "metadata": {"finishReason": recovered_reason},
+                            "usage": {"input_tokens": 222, "output_tokens": if recovered_reason == "length" { budget } else { 60 }},
+                        })))
+                    }
                 },
             )
             .await
             .expect("generation");
-            assert_eq!(calls, 2);
-            let validation = &events
-                .iter()
-                .find(|(name, _)| name == "StoryGenerationValidation")
-                .expect("validation")
-                .1;
-            assert_eq!(validation["initialWordCount"], initial_count);
-            assert_eq!(validation["lengthRevisionCalls"], 1);
-            assert_eq!(validation["initialProseUsage"]["input_tokens"], 111);
-            assert_eq!(
-                validation["initialProseUsage"]["output_tokens"],
-                if initial_reason == "length" {
-                    initial_budget
-                } else {
-                    1000
-                }
-            );
-            assert_eq!(
-                validation["revisionCompletion"]["usage"]["input_tokens"],
-                222
-            );
-            let revised_budget = validation["revisionCompletion"]["maxOutputTokens"]
-                .as_u64()
-                .expect("revision budget");
-            assert_eq!(
-                validation["revisionCompletion"]["usage"]["output_tokens"],
-                if revised_reason == "length" {
-                    revised_budget
-                } else {
-                    1000
-                }
-            );
-            assert_eq!(
-                validation["revisionCompletions"][0]["usage"],
-                validation["revisionCompletion"]["usage"]
-            );
-            assert_eq!(
-                validation["revisionCompletion"]["responseMetadata"]["finishReason"],
-                revised_reason
-            );
-            assert_eq!(
-                validation["revisionCompletion"]["finishReason"],
-                revised_reason
-            );
-            assert_eq!(validation["writeToolApplied"], writes);
-            let target = workspace.join("chapters/第1章 未命名/001.md");
-            assert_eq!(target.exists(), writes);
-            if writes {
-                assert_eq!(outcome.terminal_event, "AgentCompleted");
-                assert_eq!(
-                    visible_character_count(&fs::read_to_string(target).expect("disk")),
-                    target_count as usize
-                );
-            } else {
-                assert_eq!(outcome.terminal_event, "AgentError");
-                if retained.is_empty() {
-                    assert!(outcome.reply.contains("没有可恢复的候选正文"));
-                } else {
-                    assert!(outcome.reply.contains(&retained.repeat(100)));
-                }
-                if initial_reason == "length" && !retained.is_empty() {
-                    assert!(outcome.reply.contains("不完整片段"));
-                    assert!(!outcome.reply.contains("可复制后继续修改"));
-                }
-                if initial_reason == "stop" && revised_reason == "length" {
-                    assert!(
-                        validation["message"]
-                            .as_str()
-                            .expect("message")
-                            .contains("修订输出不完整")
-                    );
-                    assert_eq!(validation["outputTruncated"], false);
-                }
-            }
-        }
-    }
 
-    #[tokio::test]
-    async fn guidance_recovers_reasoning_exhaustion_without_changing_the_word_target() {
-        for (initial_count, succeeds) in [(0, true), (19, true), (19, false)] {
-            let directory = tempdir().expect("workspace");
-            let workspace = directory.path().canonicalize().expect("root");
-            let state = AppState::with_paths(
-                "token",
-                directory.path().join("home"),
-                directory.path().join("bridge"),
-                Some(workspace.clone()),
-                None,
-            )
-            .expect("state");
-            let (mut payload, mut options) = story_request("short");
-            payload.reasoning_effort = "low".into();
-            options.chapter_word_count_target = Some(1600);
-            options.precise_word_count_enabled = false;
-            options.fragment_count = 1;
-            let (sender, _receiver) = mpsc::channel(64);
-            let mut events = Vec::new();
-            let mut calls = 0;
-            let mut first_budget = 0;
-            let outcome = run_create_new_with_completion(&state, &payload, &options, &workspace, "trace", "session", &provider_identity(),
-                &crate::execution::ExecutionCancellation::default(), &sender, &mut events, |request| {
-                    calls += 1;
-                    assert!(calls <= 2);
-                    assert!(request["messages"][0]["content"].as_str().expect("prompt").contains("约 1600 字"));
-                    assert_eq!(request["messages"].as_array().expect("messages").len(), 2);
-                    let budget = request["maxOutputTokens"].as_u64().expect("budget");
-                    if calls == 1 { first_budget = budget; } else { assert!(budget > first_budget); }
-                    let complete = calls == 2 && succeeds;
-                    std::future::ready(Ok(json!({"content": "文".repeat(if complete { 1500 } else { initial_count }),
-                        "metadata": {"finishReason": if complete { "stop" } else { "max_output_tokens" }},
-                        "usage": {"input_tokens": calls * 111, "output_tokens": if complete { 12000 } else { budget }}})))
-                }).await.expect("generation");
-            assert_eq!(calls, 2);
+            let expected_calls = if initial_reason == "length" || initial.is_empty() {
+                2
+            } else {
+                1
+            };
+            assert_eq!(calls, expected_calls);
             assert_eq!(
                 outcome.terminal_event,
-                if succeeds {
+                if should_write {
                     "AgentCompleted"
                 } else {
                     "AgentError"
                 }
             );
-            assert_eq!(
-                workspace.join("chapters/第1章 未命名/001.md").is_file(),
-                succeeds
-            );
-            let validation = &events
+            let validation = events
                 .iter()
                 .find(|(name, _)| name == "StoryGenerationValidation")
                 .expect("validation")
-                .1;
-            assert_eq!(validation["outputRecovery"], true);
+                .1
+                .clone();
+            assert_eq!(validation["providerCalls"], expected_calls);
+            assert_eq!(validation["outputRecovery"], expected_calls == 2);
+            assert_eq!(validation["writeToolApplied"], should_write);
+            assert!(validation.get("lengthRevisionCalls").is_none());
+            let accounting = events
+                .iter()
+                .find(|(name, _)| name == "StoryCallAccounting")
+                .expect("accounting")
+                .1
+                .clone();
+            assert_eq!(accounting["outputRecoveryCalls"], expected_calls - 1);
             assert_eq!(
-                validation["initialProseUsage"],
-                json!({"input_tokens":111,"output_tokens":first_budget})
-            );
-            assert_eq!(
-                validation["revisionCompletion"]["usage"]["input_tokens"],
-                222
-            );
-            assert_eq!(
-                validation["revisionCompletion"]["usage"]["output_tokens"],
-                if succeeds {
-                    12000
-                } else {
-                    (first_budget * 2).min(65_536)
-                }
-            );
-            assert_eq!(
-                validation["revisionCompletions"][0]["usage"],
-                validation["revisionCompletion"]["usage"]
+                workspace.join("chapters/第1章 未命名/001.md").is_file(),
+                should_write
             );
         }
     }
-
     #[tokio::test]
     async fn provider_failure_emits_tier_accounting_and_no_story_file() {
         let directory = tempdir().expect("tempdir");
@@ -3459,24 +3020,14 @@ mod tests {
     }
 
     #[test]
-    fn multi_fragment_validation_uses_one_candidate_length_gate() {
+    fn multi_fragment_validation_checks_structure_without_a_length_gate() {
         let directory = tempdir().expect("tempdir");
         fs::create_dir_all(directory.path().join("chapters")).expect("chapters");
         let targets = plan_create_new_targets(directory.path(), "default_chapter_directory", 3)
             .expect("targets");
         let content = ["甲".repeat(500), "乙".repeat(500), "丙".repeat(500)].join("\n\n");
         let fragments = split_publishable_prose(&content, 3);
-        let validation = validate_candidate(
-            &content,
-            &targets,
-            &fragments,
-            "replay",
-            "short",
-            SHORT_HARD_MINIMUM,
-            SHORT_RUNTIME_MAXIMUM,
-            &cold_start_calibration(),
-            true,
-        );
+        let validation = validate_candidate(&content, &targets, &fragments, "replay", "short");
         assert_eq!(validation["passed"], true);
         assert_eq!(validation["fragmentCount"], 3);
         assert_eq!(validation["actualWordCount"], 1500);

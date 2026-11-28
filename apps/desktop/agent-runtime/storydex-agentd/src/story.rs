@@ -73,7 +73,6 @@ pub(crate) struct StorySettingsInput {
     story_fragment_count: Option<i64>,
     chapter_length_tier: Option<String>,
     chapter_word_count_target: Option<i64>,
-    precise_word_count_enabled: Option<bool>,
     continuity_tracking_enabled: Option<bool>,
     story_craft_enabled: Option<bool>,
     story_fragment_word_count: Option<i64>,
@@ -161,13 +160,8 @@ fn default_settings() -> Value {
         "maxSegmentsPerChapter": 3,
         "storyFragmentCount": 1,
         "chapterLengthTier": "medium",
-        "chapterWordCountTarget": 3000,
-        "preciseWordCountEnabled": false,
         "continuityTrackingEnabled": true,
         "storyCraftEnabled": true,
-        "storyFragmentWordCount": 3000,
-        "storyFragmentWordCountMin": 3000,
-        "storyFragmentWordCountMax": 3000,
         "storyChapterTemplateId": DEFAULT_CHAPTER_TEMPLATE_ID,
         "autoUpdateVariables": false,
         "autoUpdateWiki": false,
@@ -198,6 +192,14 @@ fn normalize_extension(input: &StorySettingsInput, current: &Value) -> String {
     }
 }
 
+pub(crate) fn migrate_legacy_chapter_length_tier(target: Option<i64>) -> &'static str {
+    match target {
+        Some(value) if value <= 2_000 => "short",
+        Some(value) if value > 4_000 => "long",
+        _ => "medium",
+    }
+}
+
 fn i64_value(
     input: Option<i64>,
     current: &Value,
@@ -224,6 +226,29 @@ fn read_settings(workspace: &Path) -> Result<Value, Response> {
     if let (Some(defaults), Some(current)) = (defaults.as_object_mut(), current.as_object()) {
         for (key, value) in current {
             defaults.insert(key.clone(), value.clone());
+        }
+        let saved_tier = current
+            .get("chapterLengthTier")
+            .and_then(Value::as_str)
+            .filter(|tier| matches!(*tier, "short" | "medium" | "long"));
+        let legacy_target = [
+            "chapterWordCountTarget",
+            "storyFragmentWordCount",
+            "storyFragmentWordCountMax",
+            "storyFragmentWordCountMin",
+        ]
+        .iter()
+        .find_map(|key| current.get(*key).and_then(Value::as_i64));
+        let tier = saved_tier.unwrap_or_else(|| migrate_legacy_chapter_length_tier(legacy_target));
+        defaults.insert("chapterLengthTier".into(), json!(tier));
+        for key in [
+            "chapterWordCountTarget",
+            "storyFragmentWordCount",
+            "storyFragmentWordCountMax",
+            "storyFragmentWordCountMin",
+            "preciseWordCountEnabled",
+        ] {
+            defaults.remove(key);
         }
     }
     Ok(defaults)
@@ -382,60 +407,21 @@ pub(crate) async fn update_story_settings(
                 20
             )),
         );
+        let legacy_target = input
+            .chapter_word_count_target
+            .or(input.story_fragment_word_count)
+            .or(input.story_fragment_word_count_max)
+            .or(input.story_fragment_word_count_min);
         let tier = input
             .chapter_length_tier
             .as_deref()
-            .or_else(|| baseline.get("chapterLengthTier").and_then(Value::as_str))
             .filter(|value| matches!(*value, "short" | "medium" | "long"))
-            .unwrap_or("medium")
-            .to_owned();
+            .or_else(|| {
+                legacy_target.map(|target| migrate_legacy_chapter_length_tier(Some(target)))
+            })
+            .or_else(|| baseline.get("chapterLengthTier").and_then(Value::as_str))
+            .unwrap_or("medium");
         object.insert("chapterLengthTier".to_owned(), json!(tier));
-        let target = i64_value(
-            input
-                .chapter_word_count_target
-                .or(input.story_fragment_word_count),
-            &baseline,
-            "chapterWordCountTarget",
-            3000,
-            100,
-            20_000,
-        );
-        object.insert("chapterWordCountTarget".to_owned(), json!(target));
-        object.insert("storyFragmentWordCount".to_owned(), json!(target));
-        // An explicit canonical target supersedes old range aliases. Preserve
-        // legacy range-only requests until those clients migrate.
-        let canonical_target = input.chapter_word_count_target.map(|_| target);
-        object.insert(
-            "storyFragmentWordCountMin".to_owned(),
-            json!(i64_value(
-                canonical_target.or(input.story_fragment_word_count_min),
-                &baseline,
-                "storyFragmentWordCountMin",
-                target,
-                100,
-                20_000
-            )),
-        );
-        object.insert(
-            "storyFragmentWordCountMax".to_owned(),
-            json!(i64_value(
-                canonical_target.or(input.story_fragment_word_count_max),
-                &baseline,
-                "storyFragmentWordCountMax",
-                target,
-                100,
-                20_000
-            )),
-        );
-        object.insert(
-            "preciseWordCountEnabled".to_owned(),
-            json!(input.precise_word_count_enabled.unwrap_or_else(|| {
-                baseline
-                    .get("preciseWordCountEnabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })),
-        );
         object.insert(
             "continuityTrackingEnabled".to_owned(),
             json!(input.continuity_tracking_enabled.unwrap_or_else(|| {
@@ -1020,7 +1006,9 @@ mod tests {
     fn default_settings_include_compatibility_fields() {
         let settings = default_settings();
         assert_eq!(settings["storySegmentFormat"], "md");
-        assert_eq!(settings["preciseWordCountEnabled"], false);
+        assert_eq!(settings["chapterLengthTier"], "medium");
+        assert!(settings.get("preciseWordCountEnabled").is_none());
+        assert!(settings.get("chapterWordCountTarget").is_none());
         assert_eq!(settings["storyCraftEnabled"], true);
         assert_eq!(
             settings["storyChapterTemplateId"],
@@ -1042,6 +1030,28 @@ mod tests {
         let settings = read_settings(&workspace).expect("settings");
         assert_eq!(settings["storyCraftEnabled"], false);
         assert!(!bool_value(None, &settings, "storyCraftEnabled", true));
+    }
+
+    #[test]
+    fn reads_legacy_length_before_applying_the_default_tier() {
+        let root = tempdir().expect("root");
+        let workspace = root.path().canonicalize().expect("workspace");
+        let path = workspace.join(SETTINGS_RELATIVE_PATH);
+        fs::create_dir_all(path.parent().expect("settings parent")).expect("mkdir");
+        for (old, tier) in [
+            (json!({"chapterWordCountTarget": 2000}), "short"),
+            (json!({"storyFragmentWordCount": 2001}), "medium"),
+            (json!({"storyFragmentWordCountMax": 4001}), "long"),
+            (
+                json!({"chapterLengthTier": "short", "chapterWordCountTarget": 6000}),
+                "short",
+            ),
+        ] {
+            write_json(&path, &old).expect("legacy settings");
+            let settings = settings_response(&workspace).expect("migrated settings");
+            assert_eq!(settings["chapterLengthTier"], tier);
+            assert!(settings.get("chapterWordCountTarget").is_none());
+        }
     }
 
     #[test]

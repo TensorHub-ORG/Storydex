@@ -970,17 +970,6 @@ fn get_bool(document: &Value, path: &[&str]) -> bool {
     cursor.as_bool().unwrap_or(false)
 }
 
-fn get_i64(document: &Value, path: &[&str], fallback: i64) -> i64 {
-    let mut cursor = document;
-    for key in path {
-        let Some(next) = cursor.get(*key) else {
-            return fallback;
-        };
-        cursor = next;
-    }
-    cursor.as_i64().unwrap_or(fallback)
-}
-
 fn get_strings(document: &Value, path: &[&str]) -> Vec<String> {
     let mut cursor = document;
     for key in path {
@@ -1155,22 +1144,6 @@ fn virtual_modules(document: &Value) -> Vec<PresetModule> {
                 lines.join("\n"),
             ));
         }
-    }
-    let minimum = get_i64(document, &["lengthContract", "bodyMinChars"], 1200);
-    let target = get_i64(document, &["lengthContract", "bodyTargetChars"], 2400);
-    let maximum = get_i64(document, &["lengthContract", "bodyMaxChars"], 3600);
-    if minimum != 0 && maximum != 0 {
-        let paragraph_min = get_i64(document, &["lengthContract", "paragraphMin"], 6);
-        let paragraph_max = get_i64(document, &["lengthContract", "paragraphMax"], 24);
-        modules.push(virtual_module(
-            "v1_length_contract",
-            "长度合同",
-            "boundary",
-            60,
-            format!(
-                "正文不少于 {minimum} 字，目标 {target} 字，上限 {maximum} 字；段落 {paragraph_min}-{paragraph_max} 段。不足下限视为未完成。"
-            ),
-        ));
     }
     if let Some(replacements) = document
         .get("terms")
@@ -3920,6 +3893,8 @@ mod tests {
         assert!(compiled.contains("ACTIVE PRESET RULE"));
         assert!(compiled.contains("NATURAL PROSE"));
         assert!(!compiled.contains("DISABLED ADVICE"));
+        assert!(!compiled.contains("正文不少于"));
+        assert!(!compiled.contains("不足下限视为未完成"));
 
         document["guidanceModules"][0]["enabledByDefault"] = json!(false);
         fs::write(
