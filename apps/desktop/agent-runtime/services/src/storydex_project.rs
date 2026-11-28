@@ -1576,10 +1576,13 @@ fn continuity_observations(sources: &[ProjectionSource]) -> Vec<Value> {
             let quote = entry["quote"].as_str().unwrap_or_default();
             let identity = (kind.to_owned(), key.to_owned());
             if !manifest_valid
-                || !matches!(kind, "character" | "thread" | "event" | "commitment")
+                || !matches!(
+                    kind,
+                    "character" | "thread" | "foreshadowing" | "event" | "commitment"
+                )
                 || key.trim().is_empty()
                 || summary.trim().is_empty()
-                || !matches!(status, "active" | "resolved" | "abandoned")
+                || !matches!(status, "active" | "hinted" | "resolved" | "abandoned")
                 || quote.trim().is_empty()
                 || !expected_paths.contains(source_path)
                 || !sources_by_path
@@ -4879,6 +4882,51 @@ mod tests {
                 .iter()
                 .any(|node| node["label"] == "project" || node["label"] == "chapter-progress")
         );
+    }
+
+    #[test]
+    fn knowledge_sync_includes_hinted_foreshadowing_continuity_observations() {
+        use sha2::{Digest, Sha256};
+
+        let root = tempdir().expect("root");
+        let chapter_path = "chapters/第1章 渡口/001.md";
+        let chapter_text = "林岚低头看着那块暗红底漆。";
+        let chapter_file = root.path().join(chapter_path);
+        fs::create_dir_all(chapter_file.parent().expect("parent")).expect("dir");
+        fs::write(&chapter_file, chapter_text).expect("chapter");
+        let sha = format!("{:x}", Sha256::digest(chapter_text.as_bytes()));
+        let record_rel = continuity_record_path(&[chapter_path]).expect("record path");
+        let continuity_file = root.path().join(record_rel);
+        fs::create_dir_all(continuity_file.parent().expect("parent")).expect("dir");
+        fs::write(
+            &continuity_file,
+            serde_json::to_string(&json!({
+                "schemaVersion": 1,
+                "sources": [{"path": chapter_path, "sha256": sha}],
+                "entries": [{
+                    "kind": "foreshadowing",
+                    "key": "暗红底漆",
+                    "summary": "认出漆种但未查清来历。",
+                    "status": "hinted",
+                    "characters": [],
+                    "sourcePath": chapter_path,
+                    "quote": chapter_text
+                }]
+            }))
+            .expect("json"),
+        )
+        .expect("continuity");
+
+        let graph = StorydexKnowledge::new(root.path())
+            .expect("service")
+            .sync(false)
+            .expect("sync");
+        let nodes = graph["graph"]["nodes"].as_array().expect("nodes");
+        assert!(nodes.iter().any(|node| {
+            node["label"] == "暗红底漆"
+                && node["observationKind"] == "foreshadowing"
+                && node["observationStatus"] == "hinted"
+        }));
     }
 
     #[test]

@@ -13,12 +13,13 @@ pub(crate) const PLAN_GUIDANCE: &str = r#"为这部小说写一次短构思，�
 然后只选本章最有用的着眼点，不列套路清单：
 viewpoint：视角人物此刻特别留意什么，判断带着什么经验或偏见。
 sceneFocus：本章值得读的具体经历。把眼前事件与人物自己的愿望、牵挂或处境连起来；可以是交锋、发现、独处，也可以是平常相处。尊重作者已有情节，不为避免俗套强加意外。
-expand：哪一次互动或体验值得停留，人物怎样理解、回应并影响后续。关注这两个人的关系为何使这次经历不同；玩笑、坦白、回避和心理直写都可用，日常也能让关系变得值得在意。前文的承诺、误会、习惯或物件与本章有关时，写清它怎样影响当下或显出新含义；没有依据或与本章无关就不安排呼应。不把过去重讲一遍，不每章增加一条新谜团。
-dialogueStrategies可省，通常一两人：一句写此人眼下所求与最起作用的顾虑，不给所有人安排隐情。perspectiveMovement可省：已有关系或看法怎样留下余波，也允许暂不变化；不强制成长、和解、反转或悲剧。
+expand：拒绝“一问一答把事办完”的平直推演：写明这一次互动如何展开——先有一次试探、错位、回避、生活习惯里的停顿或彼此目的拉扯，再落到关键决定。作者大纲留白时，主动借人物各自性格、生计处境与日常呼吸感把场景立起来。前文承诺、误会、习惯或物件与本章有关时，写清它怎样影响当下或显出新含义；无关不强塞，不每章硬造新谜团。
+dialogueStrategies：凡本章有两人及以上对手戏，必填1—2人此刻真实的私心与顾虑（如想探出什么、顾忌戳破什么、说话时会怎么绕、顶或退）；不写空洞标签，只有纯粹单人独处无对话时才留空。perspectiveMovement：写出视角人物本场内的情绪温度与判断移动——从起初抱着什么念头或心气，经哪句话、哪个细节动摇或刺痛后变成什么余波；只有纯事务过渡才留空。
+foreshadowingFocus可省（最多120字）：若资料中有未回收或半揭晓（active/hinted）的伏笔且与本章有关，或作者要求在本章埋设/推进/回收某条伏笔，用一句话写明处理哪一条、它怎样改变或牵动当下人物处境；无关联时留空，不强塞呼应。
 compress只列可概述的重复手续、解释与过渡，把篇幅留给上述经历。ending给作者允许的自然停点，不抢写后章。opening留空，具体措辞交给正文。
 factLocks通常0—2条，注明易误改的既有事实及来源，不罗列所有约束，不把人物猜测或未来计划变成事实。可以创造未指定且与设定相容的背景与细节；不能倒填关键同意、资源已到位或事情早已完成来绕过阻力。
 仅返回JSON，候选创作部分目标200—350字、硬上限1000字符；含作者要求合计不超过1400字符，可选字段直接省略，不填长分析：
-{"requiredEvents":[{"quote":"本轮作者要求中的连续原句，最多400字","event":"本章必须实际发生的事件，最多160字"}],"remainOpen":[{"quote":"本轮作者要求中的连续原句，最多400字","event":"仍须保留未解决的事项，最多160字"}],"factLocks":[{"fact":"易误改的既有约束，最多100字","source":"短来源，最多80字"}],"viewpoint":"视角与注意力，最多40字","sceneFocus":"最值得停留的具体问题或分歧，最多160字","perspectiveMovement":"待检验的理解，最多120字，可空","dialogueStrategies":[{"character":"人物，最多40字","strategy":"独有意图，最多100字"}],"expand":"值得写细的回应及后续，最多160字","compress":["合并概述的内容，每项最多80字"],"ending":"本次停点，最多100字","opening":null}
+{"requiredEvents":[{"quote":"本轮作者要求中的连续原句，最多400字","event":"本章必须实际发生的事件，最多160字"}],"remainOpen":[{"quote":"本轮作者要求中的连续原句，最多400字","event":"仍须保留未解决的事项，最多160字"}],"factLocks":[{"fact":"易误改的既有约束，最多100字","source":"短来源，最多80字"}],"viewpoint":"视角与注意力，最多40字","sceneFocus":"最值得停留的具体问题或分歧，最多160字","perspectiveMovement":"视角人物本场情绪落差或认知移动，最多120字","dialogueStrategies":[{"character":"人物，最多40字","strategy":"此刻私心、顾虑及说话迂回方式，最多100字"}],"expand":"值得写细的波折、试探与日常呼吸感，最多160字","compress":["合并概述的内容，每项最多80字"],"foreshadowingFocus":"本章推进或回收的既有伏笔及其对人物的影响，最多120字，可空","ending":"本次停点，最多100字","opening":null}
 requiredEvents最多8条，remainOpen最多4条，factLocks最多4条，dialogueStrategies最多3人，compress最多3项，均可空。合同原句须来自本轮作者要求；其他来源仅供核对，不表示事实已获程序验证。"#;
 
 pub(crate) const REVIEW_GUIDANCE: &str = r#"顺读作者要求的正文范围，先看本章明确要求的事件是否实际发生，再看读者是否真正经历了关键场面：人物的话有没有接住对方、视角人物的判断是否可理解，重要互动有没有被事务说明挤掉。需要修改时先说明哪段原句造成了什么具体阅读问题，再用原生精确编辑修正。允许在作者范围内补写与已确认设定相容的背景、场面细节、当场对话与心理；不能倒填此前已同意、资源已到位或关键行动已完成来绕开现有障碍，也不能改掉已确认的人物关系、主体与事实。保留本书声音和有效原句。修改完成后连读前后段，核对说话人、知情渠道和人物决定，无法确认的修法撤回并说明。只处理作者授权的范围，不因一次润色扩写全章。"#;
@@ -26,7 +27,7 @@ pub(crate) const REVIEW_GUIDANCE: &str = r#"顺读作者要求的正文范围，
 pub(crate) const AGENT_GUIDANCE: &str = r#"本项目已开启「写前构思」。仅在小说创作、续写或实质改稿时采用：用 StorydexCraftRead 取得本章资料；已读资料直接复用。在既有回合中简短选择本章值得展开的经历、人物自己的牵挂与回应、有关的前文余波和可略写部分，再写正文。已有作者确认方案直接使用；一处明确改稿直接编辑，不另写构思表。构思不写入事实记录，不逐项展示检查表。
 不自动启动写后审稿、全章重写或核对循环。作者主动要求检查、复稿时，按工具的reviewGuidance处理指定范围，保留有效原句与本书声音；涉及主要剧情的改变须符合作者要求。只声明实际完成的检查和修改，不自评分。资料整理和普通问答不运行写作流程。"#;
 
-pub(crate) const PROSE_GUIDANCE: &str = "\n\n构思简报用于选择重点，正文不逐项汇报。沿用本书声音，展开值得停留的经历，让人物的关注、判断、话语和回应彼此影响。日常相处、幽默、心理直写与自然停点都可以成立；手续和重复说明按作用略写。作者要求本章发生的事应实际发生，候选安排服从作者要求与原文。可以补全相容的创作细节，不能倒填关键同意、资源到位或事情早已完成来绕过眼前阻力。";
+pub(crate) const PROSE_GUIDANCE: &str = "\n\n构思简报用于选择重点，正文不逐项汇报。沿用本书声音，把视角人物的情绪温度、犹豫、偏见或心气用自由间接引语直接融进叙述（不加“他想/心中暗道”），别写成只有动作没有心气的冷白描。有对手戏时让每个人物按自己的顾虑与口吻说话——允许试探、顾左右而言他或反问，不把配角写成只负责回答主角的传声筒。生活细节、日常相处、幽默与自然停点都可以成立；手续和重复说明按作用略写。作者要求本章发生的事应实际发生，可以补全相容的创作细节，不能倒填关键同意、资源到位或事情早已完成来绕过眼前阻力。";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,6 +42,8 @@ pub(crate) struct ChapterPlan {
     scene_focus: String,
     #[serde(default)]
     perspective_movement: String,
+    #[serde(default)]
+    foreshadowing_focus: Option<String>,
     #[serde(default)]
     dialogue_strategies: Vec<DialogueStrategy>,
     expand: String,
@@ -131,6 +134,12 @@ pub(crate) fn parse_plan(text: &str) -> Result<ChapterPlan> {
     for item in &mut plan.compress {
         chars += normalize_plan_field(item, 80, true, "略写事项")?;
     }
+    if let Some(focus) = &mut plan.foreshadowing_focus {
+        chars += normalize_plan_field(focus, 120, false, "伏笔照应")?;
+        if focus.is_empty() {
+            plan.foreshadowing_focus = None;
+        }
+    }
     if let Some(opening) = &mut plan.opening {
         chars += normalize_plan_field(opening, 160, false, "声音试笔")?;
         if opening.is_empty() {
@@ -220,6 +229,9 @@ impl ChapterPlan {
         if !self.perspective_movement.is_empty() {
             sections.push(format!("视角人物的理解：{}", self.perspective_movement));
         }
+        if let Some(focus) = self.foreshadowing_focus.as_deref().filter(|f| !f.is_empty()) {
+            sections.push(format!("伏笔照应：{focus}"));
+        }
         if !self.dialogue_strategies.is_empty() {
             sections.push("对白中的意图与回应：".to_owned());
             sections.extend(
@@ -252,6 +264,9 @@ impl ChapterPlan {
     /// invented past carried by the stylistic experiment.
     pub(crate) fn retrieval_text(&self) -> String {
         let mut terms = vec![self.viewpoint.clone(), self.scene_focus.clone()];
+        if let Some(focus) = self.foreshadowing_focus.as_deref().filter(|f| !f.is_empty()) {
+            terms.push(focus.to_owned());
+        }
         terms.extend(self.required_events.iter().map(|item| item.quote.clone()));
         terms.extend(self.fact_locks.iter().map(|lock| lock.fact.clone()));
         terms.extend(
@@ -278,9 +293,35 @@ mod tests {
             "dialogueStrategies":[{"character":"程远", "strategy":"先确认她是否拿走要留的东西，观察她是否愿意解释。"}],
             "expand":"让核对物件引出的那句追问得到真实回应，再决定是否交出钥匙。",
             "compress":["已经核过的水电数字可一句带过。"],
+            "foreshadowingFocus":"待回收：第1章埋下的备用钥匙，在交出主钥匙时由程远主动提起。",
             "ending":"钥匙是否交出由这次对话推动，停在会面结束。",
             "opening":null
         })
+    }
+
+    #[test]
+    fn foreshadowing_focus_is_optional_cleaned_and_feeds_brief_and_retrieval() {
+        let mut source = scene_plan();
+        let plan = parse_plan(&source.to_string()).expect("plan");
+        assert_eq!(
+            plan.foreshadowing_focus.as_deref(),
+            Some("待回收：第1章埋下的备用钥匙，在交出主钥匙时由程远主动提起。")
+        );
+        let brief = plan.writer_brief();
+        assert!(brief.contains("伏笔照应：待回收：第1章埋下的备用钥匙"));
+        assert!(plan.retrieval_text().contains("备用钥匙"));
+
+        source["foreshadowingFocus"] = Value::Null;
+        let plan = parse_plan(&source.to_string()).expect("plan without focus");
+        assert!(plan.foreshadowing_focus.is_none());
+        assert!(!plan.writer_brief().contains("伏笔照应"));
+
+        source["foreshadowingFocus"] = json!("  ");
+        let plan = parse_plan(&source.to_string()).expect("plan blank focus");
+        assert!(plan.foreshadowing_focus.is_none());
+
+        source["foreshadowingFocus"] = json!("长".repeat(121));
+        assert!(parse_plan(&source.to_string()).is_err());
     }
 
     #[test]
