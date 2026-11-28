@@ -206,8 +206,8 @@ describe("agent store action fallbacks with an empty workspace", () => {
       expect(request.sourceFollowupExpectedTraceId).toBe("");
       expect(request.storyGeneration.chapterTemplateId).toBeTruthy();
       expect(request.storyGeneration.chapterLengthTier).toBe("long");
-      expect(request.storyGeneration.chapterWordCountTarget).toBe(3000);
-      expect(request.storyGeneration.preciseWordCountEnabled).toBe(false);
+      expect(request.storyGeneration).not.toHaveProperty("chapterWordCountTarget");
+      expect(request.storyGeneration).not.toHaveProperty("preciseWordCountEnabled");
       onPacket({ _type: "AgentCompleted" });
     });
     await store.resumeFollowups();
@@ -243,8 +243,8 @@ describe("agent store action fallbacks with an empty workspace", () => {
       expect(request.activeFile).toBe("");
       expect(request.storyGeneration.chapterTemplateId).toBeTruthy();
       expect(request.storyGeneration.chapterLengthTier).toBe("short");
-      expect(request.storyGeneration.chapterWordCountTarget).toBe(3000);
-      expect(request.storyGeneration.preciseWordCountEnabled).toBe(false);
+      expect(request.storyGeneration).not.toHaveProperty("chapterWordCountTarget");
+      expect(request.storyGeneration).not.toHaveProperty("preciseWordCountEnabled");
       onPacket({ _type: "AgentCompleted" });
     });
     await store.runPrompt();

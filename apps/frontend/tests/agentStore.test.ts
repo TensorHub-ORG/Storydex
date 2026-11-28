@@ -240,8 +240,6 @@ describe("agent store streaming", () => {
     expect(request.storyGeneration).toEqual({
       fragmentCount: 1,
       chapterLengthTier: "medium",
-      chapterWordCountTarget: 3000,
-      preciseWordCountEnabled: false,
       continuityTrackingEnabled: true,
       storyCraftEnabled: true,
       chapterTemplateId: "default_chapter_directory"
@@ -653,8 +651,6 @@ describe("agent store sessions and Git decision UX", () => {
     expect(request.storyGeneration).toEqual({
       fragmentCount: 1,
       chapterLengthTier: "long",
-      chapterWordCountTarget: 3000,
-      preciseWordCountEnabled: false,
       continuityTrackingEnabled: true,
       storyCraftEnabled: true,
       chapterTemplateId: "default_chapter_directory"
@@ -1111,7 +1107,7 @@ describe("agent store coomi status normalization boundaries", () => {
     ]);
   });
 
-  it.each([false, true])("sends the target and preserves strict checking = %s", async (strict) => {
+  it.each([false, true])("sends only a tier when loading legacy strict checking = %s", async (strict) => {
     api.streamAgentPrompt.mockImplementation(async (_request: unknown, onPacket: (packet: unknown) => void) => {
       onPacket({
         _type: "TurnContract",
@@ -1128,16 +1124,14 @@ describe("agent store coomi status normalization boundaries", () => {
       chapterWordCountTarget: 4200,
       preciseWordCountEnabled: strict
     });
-    store.promptInput = "生成精确长度正文";
+    store.promptInput = "写下一章";
 
     await store.runPrompt();
 
-    expect(api.streamAgentPrompt.mock.calls[0][0].storyGeneration).toMatchObject({
-      chapterWordCountTarget: 4200,
-      preciseWordCountEnabled: strict
-    });
-    expect(store.chapterWordCountTarget).toBe(4200);
-    expect(store.preciseWordCountEnabled).toBe(strict);
+    const request = api.streamAgentPrompt.mock.calls[0][0].storyGeneration;
+    expect(request).toMatchObject({ chapterLengthTier: "long" });
+    expect(request).not.toHaveProperty("chapterWordCountTarget");
+    expect(request).not.toHaveProperty("preciseWordCountEnabled");
   });
 
   it("derives reasoning control from wire fields and prompt fallback", () => {

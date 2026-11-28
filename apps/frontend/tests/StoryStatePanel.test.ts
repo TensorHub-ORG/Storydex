@@ -33,6 +33,25 @@ afterEach(() => {
 });
 
 describe("StoryStatePanel deterministic graph and inspector behavior", () => {
+  it("syncs on opening the wiki and replays a finished writing turn during that initial request", async () => {
+    vi.useFakeTimers();
+    let finishOpening!: (result: ReturnType<typeof envelope>) => void;
+    transport.post.mockImplementationOnce(() => new Promise((resolve) => { finishOpening = resolve; }));
+    const wrapper = mountPanel({ relationshipOnly: true });
+    const agent = useAgentStore();
+    expect(transport.post.mock.calls.filter(([url]) => url === "/story/wiki/sync")).toHaveLength(1);
+    agent.isRunning = true;
+    await nextTick();
+    agent.isRunning = false;
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(transport.post.mock.calls).toHaveLength(1);
+    finishOpening(envelope({}));
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(transport.post.mock.calls.filter(([url]) => url === "/story/wiki/sync")).toHaveLength(2);
+    wrapper.unmount();
+  });
   it("preserves layout, dragging, zoom and selection when stable nodes receive new labels or evidence", async () => {
     const wrapper = mountPanel(); const u = (wrapper.vm as any).__testUtils;
     await flushPromises();
@@ -78,7 +97,18 @@ describe("StoryStatePanel deterministic graph and inspector behavior", () => {
     await flushPromises();
     const graphCall = transport.get.mock.calls.find(([url]) => url === "/story/wiki/graph");
     expect(graphCall?.[1].params.includeReview).toBe("true");
-    expect(graphCall?.[1].params.category).toBe("all");
+    expect(graphCall?.[1].params.category).toBe("characters");
+    const tabs = wrapper.findAll('[aria-label="知识图谱分类"] [role="tab"]');
+    expect(tabs.map(tab => tab.get(".ssp-wiki-category-name").text())).toEqual(["角色", "剧情", "设定"]);
+    expect(tabs[0].attributes("aria-selected")).toBe("true");
+    for (const [index, category] of ["characters", "plot", "setting"].entries()) {
+      await tabs[index].trigger("click");
+      await flushPromises();
+      expect(tabs[index].attributes("aria-selected")).toBe("true");
+      expect(transport.get).toHaveBeenCalledWith("/story/wiki/graph", expect.objectContaining({
+        params: expect.objectContaining({ category })
+      }));
+    }
     transport.get.mockImplementation(async (url: string) => {
       if (url === "/story/wiki/graph") throw new Error("图谱查询失败");
       return envelope({});
@@ -299,7 +329,8 @@ describe("StoryStatePanel deterministic graph and inspector behavior", () => {
     const wrapper = mountPanel(); const u = (wrapper.vm as any).__testUtils;
     expect(u.normalizeWikiCategory(undefined)).toBe("characters"); expect(u.normalizeWikiCategory("unknown")).toBe("characters"); expect(u.normalizeWikiCategory("plot")).toBe("plot");
     expect(u.normalizeWikiCategory("relationships")).toBe("characters");
-    expect(u.wikiCategoryTabs.value.map((tab: { id: string }) => tab.id)).toEqual(["all", "characters", "plot", "setting"]);
+    expect(u.normalizeWikiCategory("all")).toBe("characters");
+    expect(u.wikiCategoryTabs.value.map((tab: { id: string }) => tab.id)).toEqual(["characters", "plot", "setting"]);
     expect(u.preferredWikiCategory()).toBeTruthy(); expect(typeof u.hasWikiRelationshipNetwork()).toBe("boolean");
     u.selectWikiCategory("plot"); expect(u.selectedWikiCategory.value).toBe("plot"); u.selectWikiEntry(""); u.selectWikiEntry("entry");
     u.wikiGraphSearchInput.value = " query "; u.submitWikiGraphSearch(); expect(u.wikiGraphSearchQuery.value).toBe("query");
@@ -454,13 +485,13 @@ describe("StoryStatePanel deterministic graph and inspector behavior", () => {
     };
     let reviewRelations = [second];
     transport.post.mockImplementation(async (url: string) => {
+      if (url === "/story/wiki/sync") {
+        return envelope({ projectName: "Demo", entries: [], graph: { nodes: [], edges: [] } });
+      }
       if (url.endsWith("/reject")) reviewRelations = [];
       return envelope({ ok: true });
     });
     transport.get.mockImplementation(async (url: string) => {
-      if (url === "/story/wiki") {
-        return envelope({ projectName: "Demo", entries: [], graph: { nodes: [], edges: [] } });
-      }
       if (url === "/story/wiki/graph") {
         return envelope({
           graph: { nodes: [], edges: [] }, entries: [],
@@ -516,6 +547,27 @@ describe("StoryStatePanel deterministic graph and inspector behavior", () => {
       },
     );
     expect(u.wikiReviewQueue.value).toEqual([]);
+    wrapper.unmount();
+  });
+
+  it("distinguishes text observations and human-confirmed relationships in the edge inspector", async () => {
+    const wrapper = mountPanel({relationshipOnly: true});
+    const u = (wrapper.vm as any).__testUtils;
+    await flushPromises();
+    const types = ["continuity_observation", "character_observation", "relationship"];
+    u.wikiGraphQueryData.value = {graph: {
+      nodes: [{id:"a", label:"顾寒", type:"character"}, {id:"b", label:"交出日志", type:"event"}],
+      edges: types.map(type => ({id:type, type, source:"a", target:"b", knowledgeStatus:"observed",
+        reviewStatus:type === "relationship" ? "confirmed" : undefined})),
+    }};
+    u.recomputeWikiLayout();
+    for (const type of types) {
+      u.selectWikiEdge(type);
+      await nextTick();
+      expect(wrapper.get(".ssp-wiki-inspector-detail .ssp-wiki-status-chip").text()).toBe(
+        type === "relationship" ? "已确认" : "正文观察"
+      );
+    }
     wrapper.unmount();
   });
 

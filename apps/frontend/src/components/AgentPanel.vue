@@ -258,7 +258,6 @@
                   v-for="option in chapterLengthTierOptions"
                   :key="option.value"
                   type="button"
-                  :title="`目标约 ${{ short: 1500, medium: 3000, long: 6000 }[option.value]} 字，可自行调整`"
                   :class="{ active: agentStore.chapterLengthTier === option.value }"
                   :aria-pressed="agentStore.chapterLengthTier === option.value"
                   @click="updateChapterLengthTier(option.value)"
@@ -267,19 +266,8 @@
                 </button>
               </div>
             </div>
-            <label class="coomi-story-field coomi-story-precision-field">
-              <span>严格字数检查</span>
-              <input
-                type="checkbox"
-                :checked="agentStore.preciseWordCountEnabled"
-                @change="updatePreciseWordCountEnabled"
-              />
-            </label>
             <small class="coomi-story-template-hint">
-              {{ agentStore.preciseWordCountEnabled
-                ? '开启：按目标字数上下浮动 10% 验收，未达标时最多自动修订一次，会增加时间和用量；仍未达标则保留候选稿，不写入章节。'
-                : '关闭：目标字数仅作写作提示，按实际篇幅保存，不因字数偏差自动修订或拒绝保存。' }}
-              AI 不保证达到目标。字数按非空白字符计算（含标点），片段共用整章目标；空正文或检测到截断时不写入，有内容时保留候选稿并说明原因。
+              短、中、长用于提示叙事展开程度。按剧情完整度、场景和人物变化自然安排篇幅，不设字数门槛；空正文或检测到输出截断时不会写入章节。
             </small>
             <label class="coomi-story-field coomi-story-continuity-field">
               <span>整理人物与线索</span>
@@ -289,17 +277,6 @@
             <small class="coomi-story-template-hint">
               开启后，章节保存成功会额外调用一次模型整理续写记录，增加时间和用量；整理失败会提示，已保存正文保留。关闭后仍可参考已有记录。
             </small>
-            <label class="coomi-story-field">
-              <span>目标字数</span>
-              <input
-                type="number"
-                min="100"
-                max="20000"
-                step="100"
-                :value="agentStore.chapterWordCountTarget"
-                @change="updateChapterWordCountTarget"
-              />
-            </label>
             <label class="coomi-story-field coomi-story-template-field">
               <span>章节模板</span>
               <select
@@ -999,7 +976,7 @@ const reasoningLabel = computed(() => {
   return `推理：${selectedReasoningOption.value?.shortLabel || selectedReasoningMode.value}`;
 });
 const storyOptionsLabel = computed(() =>
-  `${agentStore.storyFragmentCount}片段/${agentStore.preciseWordCountEnabled ? '' : '约'}${agentStore.chapterWordCountTarget}字`
+  `${agentStore.storyFragmentCount}片段/${chapterLengthTierOptions.find((option) => option.value === agentStore.chapterLengthTier)?.label || "中"}篇幅`
 );
 const selectedChapterTemplate = computed(() =>
   agentStore.storyChapterTemplates.find((template) => template.id === agentStore.storyChapterTemplateId) || null
@@ -1276,10 +1253,8 @@ watch(
     workspaceStore.currentProject?.workspaceRoot || "",
     workspaceStore.storySettings.storyFragmentCount,
     workspaceStore.storySettings.chapterLengthTier,
-    workspaceStore.storySettings.preciseWordCountEnabled,
     workspaceStore.storySettings.continuityTrackingEnabled,
     workspaceStore.storySettings.storyCraftEnabled,
-    workspaceStore.storySettings.chapterWordCountTarget,
     workspaceStore.storySettings.storyChapterTemplateId
   ],
   () => {
@@ -1453,18 +1428,7 @@ function updateStoryFragmentCount(event: Event): void {
 }
 
 function updateChapterLengthTier(tier: ChapterLengthTier): void {
-  const target = { short: 1500, medium: 3000, long: 6000 }[tier];
-  void persistStoryGenerationOptions({ chapterLengthTier: tier, chapterWordCountTarget: target });
-}
-
-function updatePreciseWordCountEnabled(event: Event): void {
-  const target = event.target as HTMLInputElement | null;
-  void persistStoryGenerationOptions({ preciseWordCountEnabled: Boolean(target?.checked) });
-}
-
-function updateChapterWordCountTarget(event: Event): void {
-  const target = event.target as HTMLInputElement | null;
-  void persistStoryGenerationOptions({ chapterWordCountTarget: Number(target?.value || 3000) });
+  void persistStoryGenerationOptions({ chapterLengthTier: tier });
 }
 
 function updateStoryChapterTemplate(event: Event): void {
@@ -1485,8 +1449,6 @@ function syncStoryGenerationOptionsFromProjectSettings(): void {
   agentStore.setStoryGenerationOptions({
     fragmentCount: workspaceStore.storySettings.storyFragmentCount,
     chapterLengthTier: workspaceStore.storySettings.chapterLengthTier,
-    chapterWordCountTarget: workspaceStore.storySettings.chapterWordCountTarget,
-    preciseWordCountEnabled: workspaceStore.storySettings.preciseWordCountEnabled,
     continuityTrackingEnabled: workspaceStore.storySettings.continuityTrackingEnabled,
     storyCraftEnabled: workspaceStore.storySettings.storyCraftEnabled ?? true,
     chapterTemplateId: workspaceStore.storySettings.storyChapterTemplateId || "default_chapter_directory"
@@ -1496,8 +1458,6 @@ function syncStoryGenerationOptionsFromProjectSettings(): void {
 async function persistStoryGenerationOptions(options: {
   fragmentCount?: number;
   chapterLengthTier?: ChapterLengthTier;
-  chapterWordCountTarget?: number;
-  preciseWordCountEnabled?: boolean;
   continuityTrackingEnabled?: boolean;
   storyCraftEnabled?: boolean;
   chapterTemplateId?: string;
@@ -1514,8 +1474,6 @@ async function persistStoryGenerationOptions(options: {
     await workspaceStore.updateStorySettings({
       storyFragmentCount: agentStore.storyFragmentCount,
       chapterLengthTier: agentStore.chapterLengthTier,
-      chapterWordCountTarget: agentStore.chapterWordCountTarget,
-      preciseWordCountEnabled: agentStore.preciseWordCountEnabled,
       continuityTrackingEnabled: agentStore.continuityTrackingEnabled,
       storyCraftEnabled: agentStore.storyCraftEnabled,
       storyChapterTemplateId: agentStore.storyChapterTemplateId
@@ -1526,8 +1484,6 @@ async function persistStoryGenerationOptions(options: {
       agentStore.setStoryGenerationOptions({
         fragmentCount: workspaceStore.storySettings.storyFragmentCount,
         chapterLengthTier: workspaceStore.storySettings.chapterLengthTier,
-        chapterWordCountTarget: workspaceStore.storySettings.chapterWordCountTarget,
-        preciseWordCountEnabled: workspaceStore.storySettings.preciseWordCountEnabled,
         continuityTrackingEnabled: workspaceStore.storySettings.continuityTrackingEnabled,
         storyCraftEnabled: workspaceStore.storySettings.storyCraftEnabled ?? true,
         chapterTemplateId: workspaceStore.storySettings.storyChapterTemplateId

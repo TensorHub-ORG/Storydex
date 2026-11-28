@@ -925,8 +925,6 @@ export const useAgentStore = defineStore("agent", {
             storyGeneration: {
               fragmentCount: this.storyFragmentCount,
               chapterLengthTier: this.chapterLengthTier,
-              chapterWordCountTarget: this.chapterWordCountTarget,
-              preciseWordCountEnabled: this.preciseWordCountEnabled,
               continuityTrackingEnabled: this.continuityTrackingEnabled,
               storyCraftEnabled: this.storyCraftEnabled,
               chapterTemplateId: this.storyChapterTemplateId || DEFAULT_CHAPTER_TEMPLATE_ID
@@ -1037,8 +1035,6 @@ export const useAgentStore = defineStore("agent", {
         storyGeneration: {
           fragmentCount: this.storyFragmentCount,
           chapterLengthTier: this.chapterLengthTier,
-          chapterWordCountTarget: this.chapterWordCountTarget,
-          preciseWordCountEnabled: this.preciseWordCountEnabled,
           continuityTrackingEnabled: this.continuityTrackingEnabled,
           storyCraftEnabled: this.storyCraftEnabled,
           chapterTemplateId: this.storyChapterTemplateId || DEFAULT_CHAPTER_TEMPLATE_ID
@@ -1100,8 +1096,6 @@ export const useAgentStore = defineStore("agent", {
         storyGeneration: {
           fragmentCount: this.storyFragmentCount,
           chapterLengthTier: this.chapterLengthTier,
-          chapterWordCountTarget: this.chapterWordCountTarget,
-          preciseWordCountEnabled: this.preciseWordCountEnabled,
           continuityTrackingEnabled: this.continuityTrackingEnabled,
           storyCraftEnabled: this.storyCraftEnabled,
           chapterTemplateId: this.storyChapterTemplateId || DEFAULT_CHAPTER_TEMPLATE_ID
@@ -1256,8 +1250,6 @@ export const useAgentStore = defineStore("agent", {
         storyGeneration: {
           fragmentCount: this.storyFragmentCount,
           chapterLengthTier: this.chapterLengthTier,
-          chapterWordCountTarget: this.chapterWordCountTarget,
-          preciseWordCountEnabled: this.preciseWordCountEnabled,
           continuityTrackingEnabled: this.continuityTrackingEnabled,
           storyCraftEnabled: this.storyCraftEnabled,
           chapterTemplateId: this.storyChapterTemplateId || DEFAULT_CHAPTER_TEMPLATE_ID
@@ -1586,28 +1578,8 @@ export const useAgentStore = defineStore("agent", {
         const toolRegistry = toRecord(visiblePacket.toolRegistry) || {};
         const contextAssembly = toRecord(visiblePacket.contextAssembly) || {};
         const contextBudget = toRecord(contextAssembly.budget) || {};
-        const wordCountPolicy = toRecord(turnPlan.wordCountPolicy) || {};
-        const preciseTarget = firstNumber(turnPlan, ["chapterWordCountTarget"]);
-        const precisePlan = wordCountPolicy.mode === "precise" && preciseTarget !== null;
         if (turnPlan.chapterLengthTier !== undefined) {
-          this.chapterLengthTier = normalizeChapterLengthTier(
-            turnPlan.chapterLengthTier
-          );
-        }
-        if (precisePlan) {
-          this.setStoryGenerationOptions({
-            chapterLengthTier: this.chapterLengthTier,
-            chapterWordCountTarget: preciseTarget,
-            preciseWordCountEnabled: true
-          });
-        } else if (wordCountPolicy.mode === "guidance" && preciseTarget !== null) {
-          this.setStoryGenerationOptions({
-            chapterLengthTier: this.chapterLengthTier,
-            chapterWordCountTarget: preciseTarget,
-            preciseWordCountEnabled: false
-          });
-        } else if (turnPlan.chapterLengthTier !== undefined) {
-          this.preciseWordCountEnabled = false;
+          this.chapterLengthTier = normalizeChapterLengthTier(turnPlan.chapterLengthTier);
         }
         nextRun.audit = [
           ...nextRun.audit,
@@ -1634,7 +1606,6 @@ export const useAgentStore = defineStore("agent", {
             version: Number(visiblePacket._version || 1),
             passed: Boolean(visiblePacket.passed),
             algorithm: String(visiblePacket.algorithm || ""),
-            exact: Boolean(visiblePacket.exact),
             fragmentCount: Number(visiblePacket.fragmentCount || 0),
             generatedWordCount: Number(visiblePacket.generatedWordCount || 0),
             actualWordCount: Number(
@@ -1644,14 +1615,10 @@ export const useAgentStore = defineStore("agent", {
                 || 0
             ),
             chapterLengthTier: String(visiblePacket.chapterLengthTier || ""),
-            tierHit: visiblePacket.tierHit === true,
-            tierDeviation: String(visiblePacket.tierDeviation || ""),
             machineQualityPassed: visiblePacket.machineQualityPassed === true,
-            overBudget: Boolean(visiblePacket.overBudget),
             chapterContentMode: String(visiblePacket.chapterContentMode || ""),
             structurePassed: Boolean(visiblePacket.structurePassed),
             writeToolApplied: Boolean(visiblePacket.writeToolApplied),
-            correctionAttempt: Number(visiblePacket.correctionAttempt || 0),
             fragments: Array.isArray(visiblePacket.fragments) ? visiblePacket.fragments : []
           }
         ];
@@ -2076,7 +2043,7 @@ function streamPacketToWaterfallItem(
       // 通过=系统提示，未通过=黄色"提示"，一律不再走红色 error 分支。
       type: status === "warning" ? "notice" : "system",
       status,
-      title: "Storydex 正文客观验收",
+      title: "Storydex 正文基础检查",
       content: summarizeStoryGenerationValidationPacket(packet),
       raw
     });
@@ -2426,18 +2393,10 @@ function summarizeGitAutoCommitPacket(packet: AgentStreamPacket): string {
   return `${targetLabel}：${message || "本轮无文件变更，未创建版本记录"}${targetSuffix}`;
 }
 
-function summarizeTurnContractPacket(packet: AgentStreamPacket): string {
-  const intentFrame = toRecord(packet.intentFrame) || {};
-  const turnPlan = toRecord(packet.turnPlan) || {};
-  const executionPolicy = toRecord(packet.executionPolicy) || {};
-  const updatePolicy = toRecord(packet.updatePolicy) || {};
-  const skillRegistry = toRecord(packet.skillRegistry) || {};
-  const toolRegistry = toRecord(packet.toolRegistry) || {};
-  const contextAssembly = toRecord(packet.contextAssembly) || {};
-  const intent = firstString(intentFrame, ["primary"]) || "general";
-  const operationType = firstString(intentFrame, ["operationType"]);
-  const complexity = firstString(intentFrame, ["complexity"]);
-  const fragmentCount = firstNumber(turnPlan, ["fragmentCount"]) ?? 1;
+function contractLengthSummary(turnPlan: Record<string, unknown>): string[] {
+  if (!turnPlan.wordCountPolicy && !["chapterWordCountTarget", "fragmentWordCount", "fragmentWordCountMin", "fragmentWordCountMax"].some(key => turnPlan[key] !== undefined)) {
+    return turnPlan.chapterLengthTier ? [`本次续写篇幅：${chapterLengthTierLabel(normalizeChapterLengthTier(turnPlan.chapterLengthTier))}`] : [];
+  }
   const wordCountPolicy = toRecord(turnPlan.wordCountPolicy) || {};
   const chapterLengthTier = normalizeChapterLengthTier(
     turnPlan.chapterLengthTier ?? wordCountPolicy.tier
@@ -2463,6 +2422,38 @@ function summarizeTurnContractPacket(packet: AgentStreamPacket): string {
     ?? (wordCountPolicy.mode === "precise"
       ? Math.floor(chapterWordCountTarget * 1.10)
       : Math.round(fragmentWordCountMax * 1.30));
+  const pieces = [
+    ...(tierMode
+      ? [`本次续写篇幅：${chapterLengthTierLabel(chapterLengthTier)}`]
+      : wordCountPolicy.mode === "guidance"
+        ? [turnPlan.chapterWordCountTarget ? `参考目标：约 ${chapterWordCountTarget} 字` : `参考篇幅：${chapterLengthTierLabel(chapterLengthTier)}`, "严格字数检查：关闭"]
+      : [
+          `章目标：${chapterWordCountTarget} 字`,
+          `可接受：${acceptWordCountMin}-${acceptWordCountMax} 字`
+        ]),
+  ];
+  if (tierMode) {
+    pieces.push(`档位观测：${calibrationStatus || "cold_start"}`);
+  } else if (calibrationStatus === "applied" && modelReferenceWordCount !== null) {
+    const modelIdentity = [calibrationProvider, calibrationModel].filter(Boolean).join("/");
+    pieces.push(`模型参考：${modelReferenceWordCount} 字`);
+    pieces.push(`校准：${modelIdentity || "未知模型"} · ${calibrationSampleCount} 个样本`);
+  }
+  return pieces;
+}
+
+function summarizeTurnContractPacket(packet: AgentStreamPacket): string {
+  const intentFrame = toRecord(packet.intentFrame) || {};
+  const turnPlan = toRecord(packet.turnPlan) || {};
+  const executionPolicy = toRecord(packet.executionPolicy) || {};
+  const updatePolicy = toRecord(packet.updatePolicy) || {};
+  const skillRegistry = toRecord(packet.skillRegistry) || {};
+  const toolRegistry = toRecord(packet.toolRegistry) || {};
+  const contextAssembly = toRecord(packet.contextAssembly) || {};
+  const intent = firstString(intentFrame, ["primary"]) || "general";
+  const operationType = firstString(intentFrame, ["operationType"]);
+  const complexity = firstString(intentFrame, ["complexity"]);
+  const fragmentCount = firstNumber(turnPlan, ["fragmentCount"]) ?? 1;
   const requiresTemplate = Boolean(turnPlan.requiresChapterTemplateSelection);
   const selectedTemplate = firstString(turnPlan, ["selectedChapterTemplate"]);
   const selectedTemplateDetail = toRecord(turnPlan.selectedChapterTemplateDetail) || {};
@@ -2496,23 +2487,9 @@ function summarizeTurnContractPacket(packet: AgentStreamPacket): string {
   }
   pieces.push(
     `片段：${fragmentCount} 条`,
-    ...(tierMode
-      ? [`本次续写篇幅：${chapterLengthTierLabel(chapterLengthTier)}`]
-      : wordCountPolicy.mode === "guidance"
-        ? [turnPlan.chapterWordCountTarget ? `参考目标：约 ${chapterWordCountTarget} 字` : `参考篇幅：${chapterLengthTierLabel(chapterLengthTier)}`, "严格字数检查：关闭"]
-      : [
-          `章目标：${chapterWordCountTarget} 字`,
-          `可接受：${acceptWordCountMin}-${acceptWordCountMax} 字`
-        ]),
+    ...contractLengthSummary(turnPlan),
     `小说项目 Git：${localGitLabel}`
   );
-  if (tierMode) {
-    pieces.push(`档位观测：${calibrationStatus || "cold_start"}`);
-  } else if (calibrationStatus === "applied" && modelReferenceWordCount !== null) {
-    const modelIdentity = [calibrationProvider, calibrationModel].filter(Boolean).join("/");
-    pieces.push(`模型参考：${modelReferenceWordCount} 字`);
-    pieces.push(`校准：${modelIdentity || "未知模型"} · ${calibrationSampleCount} 个样本`);
-  }
   if (requiresTemplate) {
     pieces.push("需要先选择章节目录模板");
   }
@@ -2546,7 +2523,7 @@ function summarizeTurnContractPacket(packet: AgentStreamPacket): string {
       ? "正文生成后直接整理"
       : "生成后询问";
   pieces.push(`变量：${variableUpdateLabel}`);
-  pieces.push(`WIKI：${Boolean(updatePolicy.autoUpdateWiki) ? "自动更新" : "变量后询问"}`);
+  pieces.push(`WIKI：${intent === "story_generation" ? "正文保存后同步本地知识图谱" : Boolean(updatePolicy.autoUpdateWiki) ? "自动更新" : "按任务处理"}`);
   return pieces.join(" · ");
 }
 
@@ -2562,23 +2539,13 @@ function summarizeStoryDraftMeasuredPacket(packet: AgentStreamPacket): string {
   ]) ?? 0;
   const retainedWordCount = firstNumber(record, ["retainedWordCount"]);
   const resultingWordCount = firstNumber(record, ["resultingWordCount"]);
-  const generatedWordCount = firstNumber(record, ["generatedWordCount", "draftGeneratedWordCount"]);
-  const tier = packet.chapterWordCountTarget
-    ? ` · ${packet.preciseWordCountEnabled ? '目标' : '参考目标约'} ${packet.chapterWordCountTarget} 字`
-    : packet.chapterLengthTier
-    ? ` · ${chapterLengthTierLabel(packet.chapterLengthTier)}`
-    : "";
-  const hit = packet.preciseWordCountEnabled === false ? "" : packet.chapterLengthTier
-    ? packet.tierHit === true ? " · 已命中" : " · 未命中"
-    : "";
   const tierCandidate = Boolean(
     packet.chapterLengthTier || String(record.wordCountScope || "") === "candidate"
   );
-  const pieces = [
-    tierCandidate
-      ? `本次续写：${actualWordCount} 字${tier}${hit}`
-      : `首稿整章：${initialWordCount} 字${tier}${hit}`
-  ];
+  const pieces = [tierCandidate ? `本次续写：${actualWordCount} 字` : `首稿整章：${initialWordCount} 字`];
+  if (packet.chapterLengthTier) {
+    pieces.push(`篇幅方向：${chapterLengthTierLabel(packet.chapterLengthTier)}`);
+  }
   if (retainedWordCount !== null) {
     pieces.push(`保留正文：${retainedWordCount} 字`);
   }
@@ -2586,8 +2553,8 @@ function summarizeStoryDraftMeasuredPacket(packet: AgentStreamPacket): string {
     pieces.push("尚未写入");
   } else if (tierCandidate && resultingWordCount !== null) {
     pieces.push(`落盘后本章：${resultingWordCount} 字`);
-  } else if (generatedWordCount !== null) {
-    pieces.push(`本轮新增：${generatedWordCount} 字`);
+  } else if (!tierCandidate && packet.generatedWordCount !== undefined) {
+    pieces.push(`本轮新增：${packet.generatedWordCount} 字`);
   }
   return pieces.join(" · ");
 }
@@ -2613,8 +2580,11 @@ function summarizeStoryCallAccountingPacket(packet: AgentStreamPacket): string {
   const record = packet as unknown as Record<string, unknown>;
   const logicalStoryCalls = firstNumber(record, ["logicalStoryCalls"]) ?? 0;
   const initialGenerationCalls = firstNumber(record, ["initialGenerationCalls"]) ?? 0;
-  const lengthRevisionCalls = firstNumber(record, ["lengthRevisionCalls"]) ?? 0;
-  const secondDraftCalls = firstNumber(record, ["secondDraftCalls"]) ?? 0;
+  const outputRecoveryCalls = firstNumber(record, ["outputRecoveryCalls"]);
+  const proseCalls = [`首稿 ${initialGenerationCalls}`];
+  if (outputRecoveryCalls !== null) proseCalls.push(`完整性恢复 ${outputRecoveryCalls}`);
+  if (packet.lengthRevisionCalls) proseCalls.push(`长度修订 ${packet.lengthRevisionCalls}`);
+  if (packet.secondDraftCalls) proseCalls.push(`第二稿 ${packet.secondDraftCalls}`);
   const providerAttempts = firstNumber(record, ["providerAttempts"]) ?? logicalStoryCalls;
   const transportRetries = firstNumber(record, ["transportRetries"]) ?? 0;
   const nonProseCalls = toRecord(record.nonProseCalls) || {};
@@ -2624,7 +2594,7 @@ function summarizeStoryCallAccountingPacket(packet: AgentStreamPacket): string {
   const craftRevisionCalls = firstNumber(nonProseCalls, ["craftRevision"]) ?? 0;
   const craftVerifyCalls = firstNumber(nonProseCalls, ["craftVerify"]) ?? 0;
   return [
-    `正文逻辑调用：${logicalStoryCalls} 次（首稿 ${initialGenerationCalls}，长度修订 ${lengthRevisionCalls}，第二稿 ${secondDraftCalls}）`,
+    `正文逻辑调用：${logicalStoryCalls} 次（${proseCalls.join("，")}）`,
     ...(craftPlanCalls ? [`构思：${craftPlanCalls} 次`] : []),
     ...(craftReviewCalls ? [`审稿诊断：${craftReviewCalls} 次`] : []),
     ...(craftRevisionCalls ? [`修订正文：${craftRevisionCalls} 次`] : []),
@@ -2637,6 +2607,48 @@ function summarizeStoryCallAccountingPacket(packet: AgentStreamPacket): string {
 }
 
 function summarizeStoryGenerationValidationPacket(packet: AgentStreamPacket): string {
+  if (packet.chapterWordCountTarget !== undefined || packet.targetWordCount !== undefined ||
+      packet.targetWordCountMin !== undefined || packet.tierHit !== undefined ||
+      packet.revisionApplied !== undefined) {
+    return summarizeLegacyStoryValidation(packet);
+  }
+  const packetRecord = packet as unknown as Record<string, unknown>;
+  const fragments = Array.isArray(packet.fragments) ? packet.fragments : [];
+  const actualWordCount = firstNumber(packetRecord, [
+    "actualWordCount",
+    "finalWordCount",
+    "generatedWordCount"
+  ]) ?? fragments.reduce((total, value) => {
+    const fragment = toRecord(value) || {};
+    return total + (firstNumber(fragment, ["generatedWordCount", "actualWordCount", "fileWordCount"]) ?? 0);
+  }, 0);
+  const fragmentSummaries = fragments.slice(0, 6).map((value, index) => {
+    const fragment = toRecord(value) || {};
+    const path = firstString(fragment, ["path"]) || `片段 ${index + 1}`;
+    const actual = firstNumber(fragment, ["generatedWordCount", "actualWordCount", "fileWordCount"]) ?? 0;
+    return `${path}：${actual} 字`;
+  });
+  if (fragments.length > fragmentSummaries.length) {
+    fragmentSummaries.push(`另有 ${fragments.length - fragmentSummaries.length} 个片段`);
+  }
+  const written = packet.passed === true && packet.writeToolApplied !== false;
+  const result = written ? "章节已写入" : "候选未写入";
+  const tier = packet.chapterLengthTier
+    ? ` · 篇幅方向：${chapterLengthTierLabel(packet.chapterLengthTier)}`
+    : "";
+  const checks = [];
+  if (typeof packet.structurePassed === "boolean") {
+    checks.push(packet.structurePassed ? "章节结构通过" : "章节结构未通过");
+  }
+  if (typeof packet.machineQualityPassed === "boolean") {
+    checks.push(packet.machineQualityPassed ? "正文基础检查通过" : "正文基础检查未通过");
+  }
+  const incomplete = packet.outputTruncated === true ? " · 输出不完整" : "";
+  const fragmentsDetail = fragmentSummaries.length ? ` · ${fragmentSummaries.join("；")}` : "";
+  return [result, `正文统计 ${actualWordCount} 字${tier}`, ...checks].join(" · ") + incomplete + fragmentsDetail;
+}
+
+function summarizeLegacyStoryValidation(packet: AgentStreamPacket): string {
   const packetRecord = packet as unknown as Record<string, unknown>;
   if (packet.chapterLengthTier) {
     const actualWordCount = firstNumber(packetRecord, [

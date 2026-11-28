@@ -154,32 +154,6 @@
     </details>
 
     <details class="preset-editor-section">
-      <summary>长度合同</summary>
-      <div class="preset-editor-grid">
-        <label class="preset-editor-field">
-          <span>正文最少字数</span>
-          <input type="number" v-model.number="document.lengthContract.bodyMinChars" @change="markDirty" />
-        </label>
-        <label class="preset-editor-field">
-          <span>正文目标字数</span>
-          <input type="number" v-model.number="document.lengthContract.bodyTargetChars" @change="markDirty" />
-        </label>
-        <label class="preset-editor-field">
-          <span>正文最多字数</span>
-          <input type="number" v-model.number="document.lengthContract.bodyMaxChars" @change="markDirty" />
-        </label>
-        <label class="preset-editor-field">
-          <span>段落最少</span>
-          <input type="number" v-model.number="document.lengthContract.paragraphMin" @change="markDirty" />
-        </label>
-        <label class="preset-editor-field">
-          <span>段落最多</span>
-          <input type="number" v-model.number="document.lengthContract.paragraphMax" @change="markDirty" />
-        </label>
-      </div>
-    </details>
-
-    <details class="preset-editor-section">
       <summary>思维链（阶段化清单）</summary>
       <label class="preset-editor-field-inline">
         <input type="checkbox" v-model="document.thinking.enabled" @change="markDirty" />

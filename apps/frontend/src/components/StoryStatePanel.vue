@@ -989,7 +989,7 @@ interface WikiSourceRef {
 }
 
 type StoryWikiSyntheticRole = "categoryHub" | "projectHub";
-type StoryWikiCategory = "all" | "characters" | "plot" | "setting";
+type StoryWikiCategory = "characters" | "plot" | "setting";
 
 interface StoryWikiNodePayload {
   id: string;
@@ -1225,7 +1225,7 @@ const wikiReviewError = ref("");
 const wikiReviewOpen = ref(false);
 const wikiReviewActionId = ref("");
 const wikiReviewDrafts = ref<Record<string, WikiReviewDraft>>({});
-const selectedWikiCategory = ref<StoryWikiCategory>("all");
+const selectedWikiCategory = ref<StoryWikiCategory>("characters");
 const selectedWikiEntryId = ref("");
 const selectedWikiNodeId = ref("");
 const selectedWikiEdgeId = ref("");
@@ -1285,7 +1285,6 @@ const RELATION_GRAPH_HEIGHT = 520;
 const RELATION_GRAPH_CENTER_X = RELATION_GRAPH_WIDTH / 2;
 const RELATION_GRAPH_CENTER_Y = RELATION_GRAPH_HEIGHT / 2;
 const WIKI_CATEGORY_TABS: Array<{ id: StoryWikiCategory; label: string; icon: string }> = [
-  { id: "all", label: "全部", icon: "hub" },
   { id: "characters", label: "角色", icon: "groups" },
   { id: "plot", label: "剧情", icon: "timeline" },
   { id: "setting", label: "设定", icon: "auto_stories" },
@@ -1497,13 +1496,13 @@ const wikiCategoryTabs = computed(() => {
   return WIKI_CATEGORY_TABS.map((tab) => ({
     ...tab,
     label: labels[tab.id] || tab.label,
-    count: tab.id === "all" ? wikiEntries.value.filter((entry) => entry.category !== "overview").length : counts.get(tab.id) ?? 0,
+    count: counts.get(tab.id) ?? 0,
   }));
 });
 
 const selectedWikiCategoryEntries = computed(() => {
   const category = selectedWikiCategory.value;
-  return wikiEntries.value.filter((entry) => category === "all" ? entry.category !== "overview" : entry.category === category);
+  return wikiEntries.value.filter((entry) => entry.category === category);
 });
 
 function matchesWikiKnowledgeStatus(status: unknown): boolean {
@@ -1638,7 +1637,7 @@ function resolveWikiDisplayLabel(value: unknown): string {
 }
 
 function wikiReviewStatusLabel(status?: string): string {
-  return ({ confirmed: "已确认", rejected: "已驳回", review_required: "待确认" } as Record<string, string>)[status || "review_required"] || "待确认";
+  return ({ observed: "正文观察", confirmed: "已确认", rejected: "已驳回", review_required: "待确认" } as Record<string, string>)[status || "review_required"] || "待确认";
 }
 
 function wikiEndpointLabel(id?: string, label?: string): string {
@@ -1828,6 +1827,7 @@ const wikiGraphEdges = computed<WikiGraphEdge[]>(() => {
       : label;
     const type = normalizeRelationshipGraphText(edge.type || "related").replace(/\s+/g, "-");
     const structural = type === "timeline";
+    const observation = type === "continuity_observation" || type === "character_observation";
     const directed = structural || type === "relationship";
     const geometry = buildWikiEdgeGeometry(source, target, bends[index] ?? 0, {
       gap: 3,
@@ -1850,7 +1850,7 @@ const wikiGraphEdges = computed<WikiGraphEdge[]>(() => {
       realRelation: edge.type === "relationship" && !coOccurrence,
       level,
       dimension: edge.dimension || "",
-      reviewStatus: String(edge.reviewStatus || (edge.needsReview ? "review_required" : "confirmed")),
+      reviewStatus: observation ? "observed" : String(edge.reviewStatus || (edge.needsReview ? "review_required" : "confirmed")),
       knowledgeStatus: String(edge.knowledgeStatus || "observed"),
       confidence: edge.confidence ?? null,
       sourceRefs: Array.isArray(edge.sourceRefs) ? edge.sourceRefs : [],
@@ -2020,10 +2020,7 @@ const wikiInspectorEmptyHint = computed(() => {
     return `正在展示“${wikiGraphSearchQuery.value}”的搜索结果，点击节点或连线查看详情。`;
   }
   if (selectedWikiCategory.value === "characters") {
-    return "展示独立角色卡及角色之间的关系。仅在正文或关系说明中提及的人物需要补充角色卡；跨分类关系可在“全部”中查看。";
-  }
-  if (selectedWikiCategory.value === "all") {
-    return "展示全部故事条目及跨分类关系。点击节点查看来源，点击连线查看关系证据。";
+    return "展示独立角色卡及角色之间的关系。仅在正文或关系说明中提及的人物需要补充角色卡。";
   }
   if (selectedWikiCategory.value === "plot") {
     return "章节按叙事顺序串联。点击节点查看章节来源及关联条目。";
@@ -2733,7 +2730,7 @@ async function loadWiki(): Promise<void> {
   wikiLoading.value = true;
   wikiErrorMessage.value = "";
   try {
-    const response = await apiClient.get<ApiEnvelope<StoryWikiData>>("/story/wiki");
+    const response = await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/sync");
     const data = unwrapEnvelope(response.data, "Story wiki request failed.");
     wikiData.value = data.data ?? null;
     ensureWikiSelection();
@@ -2745,6 +2742,7 @@ async function loadWiki(): Promise<void> {
     wikiErrorMessage.value = describeTransportError(error, "无法读取知识图谱。");
   } finally {
     wikiLoading.value = false;
+    resumePendingWikiSync();
   }
 }
 
@@ -2764,6 +2762,7 @@ async function rebuildWiki(): Promise<void> {
     wikiErrorMessage.value = describeTransportError(error, "知识图谱重新生成失败。");
   } finally {
     wikiRebuilding.value = false;
+    resumePendingWikiSync();
   }
 }
 
@@ -2845,10 +2844,14 @@ async function syncWiki(): Promise<void> {
     }
   } finally {
     wikiSyncing.value = false;
-    if (wikiSyncPending) {
-      wikiSyncPending = false;
-      scheduleWikiSync();
-    }
+    resumePendingWikiSync();
+  }
+}
+
+function resumePendingWikiSync(): void {
+  if (wikiSyncPending && !wikiLoading.value && !wikiRebuilding.value && !wikiSyncing.value) {
+    wikiSyncPending = false;
+    scheduleWikiSync();
   }
 }
 
@@ -3437,6 +3440,13 @@ watch(
     wikiResizeObserver.observe(panel);
   },
   { immediate: true }
+);
+
+watch(
+  () => agentStore.isRunning,
+  (running, wasRunning) => {
+    if (props.relationshipOnly && wasRunning && !running) scheduleWikiSync();
+  }
 );
 
 watch(

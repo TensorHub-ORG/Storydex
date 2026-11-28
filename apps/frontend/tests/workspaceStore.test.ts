@@ -248,7 +248,7 @@ describe("workspace store full action lifecycle", () => {
     expect(api.openWorkspaceProject).toHaveBeenCalledWith({ projectPath: "C:/next" });
   });
 
-  it("persists precise settings in order and rejects stale polling responses", async () => {
+  it("migrates a legacy target and preserves the latest explicit tier across stale polling", async () => {
     const store = useWorkspaceStore();
     store.currentProject = project; store.launchScreenVisible = false;
     store.storySettings = { ...settings } as any;
@@ -257,16 +257,17 @@ describe("workspace store full action lifecycle", () => {
     api.fetchStoryProjectSettings.mockImplementationOnce(() => new Promise(resolve => { finishPoll = resolve; }));
     const polling = store.refreshStorySettings();
     api.updateStoryProjectSettings.mockImplementationOnce(() => new Promise(resolve => { finishWrite = resolve; }));
-    const first = store.updateStorySettings({ preciseWordCountEnabled: true });
+    const first = store.updateStorySettings({ chapterWordCountTarget: 6000 });
     const second = store.updateStorySettings({ chapterWordCountTarget: 6000, chapterLengthTier: "short" });
     await flushPromises();
     expect(api.updateStoryProjectSettings).toHaveBeenCalledTimes(1);
-    expect(api.updateStoryProjectSettings.mock.calls[0][0]).toMatchObject({ preciseWordCountEnabled: true, chapterWordCountTarget: 2500 });
-    finishWrite(result({ ...settings, preciseWordCountEnabled: true }));
+    expect(api.updateStoryProjectSettings.mock.calls[0][0]).toMatchObject({ chapterLengthTier: "long" });
+    expect(api.updateStoryProjectSettings.mock.calls[0][0]).not.toHaveProperty("chapterWordCountTarget");
+    finishWrite(result({ ...settings, chapterLengthTier: "long" }));
     await Promise.all([first, second]);
-    expect(api.updateStoryProjectSettings.mock.calls[1][0]).toMatchObject({ preciseWordCountEnabled: true, chapterWordCountTarget: 6000, chapterLengthTier: "short" });
+    expect(api.updateStoryProjectSettings.mock.calls[1][0]).toMatchObject({ chapterLengthTier: "short" });
     finishPoll(result(settings)); await polling;
-    expect(store.storySettings).toMatchObject({ preciseWordCountEnabled: true, chapterWordCountTarget: 6000, chapterLengthTier: "short" });
+    expect(store.storySettings.chapterLengthTier).toBe("short");
     expect(store.storySettingsWritesPending).toBe(0);
   });
 
@@ -280,7 +281,7 @@ describe("workspace store full action lifecycle", () => {
     await store.refreshStorySettings();
     await store.updateStorySettings({ chapterWordCountTarget: 4000 });
     expect(api.updateStoryProjectSettings.mock.calls.at(-1)?.[0]).toMatchObject({
-      storyCraftEnabled: false, chapterWordCountTarget: 4000
+      storyCraftEnabled: false, chapterLengthTier: "medium"
     });
     expect(store.storySettings.storyCraftEnabled).toBe(false);
     const nextProject = { ...project, workspaceRoot: "C:/other-story", storydexRoot: "C:/other-story/.storydex" };
@@ -564,8 +565,8 @@ describe("workspace store full action lifecycle", () => {
       })
     );
     const apiPayload = api.updateStoryProjectSettings.mock.calls[0][0];
-    expect(apiPayload).toHaveProperty("chapterWordCountTarget", 2500);
-    expect(apiPayload).toHaveProperty("preciseWordCountEnabled", false);
+    expect(apiPayload).not.toHaveProperty("chapterWordCountTarget");
+    expect(apiPayload).not.toHaveProperty("preciseWordCountEnabled");
     expect(apiPayload).not.toHaveProperty("storyFragmentWordCount");
     expect(api.writeWorkspaceFile).not.toHaveBeenCalled();
     expect(store.storySettings.chapterLengthTier).toBe("long");

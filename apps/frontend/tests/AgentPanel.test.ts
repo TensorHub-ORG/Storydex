@@ -1164,84 +1164,22 @@ describe("AgentPanel", () => {
     wrapper.unmount();
   });
 
-  it("uses length shortcuts to persist a visible target with strict checking off", async () => {
-    workspace.storySettings.storyLengthTierEnabled = true;
-    const store = useAgentStore();
-    const wrapper = shallowMount(AgentPanel);
-    const utils = (wrapper.vm as any).__testUtils;
-
-    utils.toggleStoryOptions();
-    await nextTick();
-    const tierControl = wrapper.find('[role="radiogroup"][aria-label="本次续写篇幅"]');
-    const tierButtons = tierControl.findAll("button");
-    expect(tierButtons).toHaveLength(3);
-    expect(tierButtons.map((button) => button.text())).toEqual(["短", "中", "长"]);
-    expect(tierButtons[1].attributes("aria-pressed")).toBe("true");
-    expect(wrapper.findAll('input[type="number"]')).toHaveLength(2);
-    expect(wrapper.find(".coomi-story-tier-field input").exists()).toBe(false);
-    expect(wrapper.find(".coomi-story-precision-toggle").exists()).toBe(false);
-    expect(wrapper.text()).toContain("篇幅快捷选择");
-    expect(wrapper.text()).toContain("目标字数");
-    expect(wrapper.text()).toContain("不因字数偏差自动修订或拒绝保存");
-    expect((wrapper.find('.coomi-story-precision-field input').element as HTMLInputElement).checked).toBe(false);
-
-    await tierButtons[2].trigger("click");
-    await vi.waitFor(() => expect(workspace.updateStorySettings).toHaveBeenCalled());
-    expect(store.chapterLengthTier).toBe("long");
-    const persisted = workspace.updateStorySettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
-    expect(persisted).toMatchObject({ chapterLengthTier: "long", chapterWordCountTarget: 6000, preciseWordCountEnabled: false });
-    expect(store.chapterWordCountTarget).toBe(6000);
-    expect(persisted).not.toHaveProperty("storyFragmentWordCount");
-    wrapper.unmount();
-  });
-
-  it("keeps precise controls when the popover closes before settings writes finish", async () => {
-    const store = useAgentStore();
+  it("saves the chosen tier without a numeric target or strict checking", async () => {
     const wrapper = shallowMount(AgentPanel);
     await wrapper.find(".coomi-story-toggle").trigger("click");
-    const first = deferred<void>();
-    const second = deferred<void>();
-    workspace.updateStorySettings.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
-    await wrapper.find('.coomi-story-precision-field input').setValue(true);
-    await wrapper.findAll('.coomi-story-popover input[type="number"]')[1].setValue("6000");
-    await wrapper.find(".coomi-story-toggle").trigger("click");
-    expect(store.preciseWordCountEnabled).toBe(true);
-    expect(store.chapterWordCountTarget).toBe(6000);
-    workspace.storySettings.preciseWordCountEnabled = true;
-    first.resolve(); await flushPromises();
-    expect(store.chapterWordCountTarget).toBe(6000);
-    workspace.storySettings.chapterWordCountTarget = 6000;
-    second.resolve(); await flushPromises();
-    await wrapper.find(".coomi-story-toggle").trigger("click");
-    expect((wrapper.find('.coomi-story-precision-field input').element as HTMLInputElement).checked).toBe(true);
-    expect((wrapper.findAll('.coomi-story-popover input[type="number"]')[1].element as HTMLInputElement).value).toBe("6000");
-    wrapper.unmount();
-  });
-
-  it("keeps the target editable and persisted after disabling strict checks", async () => {
-    workspace.storySettings.preciseWordCountEnabled = true;
-    workspace.storySettings.chapterWordCountTarget = 6000;
-    const wrapper = shallowMount(AgentPanel);
-    await wrapper.find('.coomi-story-toggle').trigger('click');
-    expect(wrapper.text()).toContain('最多自动修订一次');
-    await wrapper.find('.coomi-story-precision-field input').setValue(false);
+    const buttons = wrapper.findAll('.coomi-story-tier-control button');
+    expect(buttons.map((button) => button.text())).toEqual(["短", "中", "长"]);
+    expect(buttons[1].attributes("aria-pressed")).toBe("true");
+    expect(wrapper.findAll('.coomi-story-popover input[type="number"]')).toHaveLength(1);
+    expect(wrapper.text()).not.toContain("目标字数");
+    expect(wrapper.find(".coomi-story-precision-field").exists()).toBe(false);
+    await buttons[2].trigger("click");
     await flushPromises();
-    expect(workspace.updateStorySettings.mock.calls.at(-1)?.[0]).toMatchObject({
-      preciseWordCountEnabled: false, chapterWordCountTarget: 6000
-    });
-    const targetInput = wrapper.findAll('.coomi-story-popover input[type="number"]')[1];
-    expect((targetInput.element as HTMLInputElement).value).toBe('6000');
-    await targetInput.setValue('5000');
-    await flushPromises();
-    expect(workspace.updateStorySettings.mock.calls.at(-1)?.[0]).toMatchObject({
-      preciseWordCountEnabled: false, chapterWordCountTarget: 5000
-    });
-    workspace.storySettings.preciseWordCountEnabled = false;
-    workspace.storySettings.chapterWordCountTarget = 5000;
-    await wrapper.find('.coomi-story-toggle').trigger('click');
-    await wrapper.find('.coomi-story-toggle').trigger('click');
-    expect((wrapper.find('.coomi-story-precision-field input').element as HTMLInputElement).checked).toBe(false);
-    expect(wrapper.text()).toContain('不因字数偏差自动修订或拒绝保存');
+    const persisted = workspace.updateStorySettings.mock.calls.at(-1)?.[0];
+    expect(persisted).toMatchObject({ chapterLengthTier: "long" });
+    expect(persisted).not.toHaveProperty("chapterWordCountTarget");
+    expect(persisted).not.toHaveProperty("preciseWordCountEnabled");
+    expect(useAgentStore().chapterLengthTier).toBe("long");
     wrapper.unmount();
   });
 
@@ -1252,7 +1190,7 @@ describe("AgentPanel", () => {
     await wrapper.find('.coomi-story-continuity-field input').setValue(false);
     await flushPromises();
     expect(workspace.updateStorySettings.mock.calls.at(-1)?.[0]).toMatchObject({
-      continuityTrackingEnabled: false, preciseWordCountEnabled: false
+      continuityTrackingEnabled: false
     });
     expect(useAgentStore().continuityTrackingEnabled).toBe(false);
     wrapper.unmount();
@@ -1323,7 +1261,7 @@ describe("AgentPanel", () => {
     wrapper.unmount();
   });
 
-  it("persists precise word-count controls and opens feedback diagnostics", async () => {
+  it("opens feedback diagnostics for a project with legacy length settings", async () => {
     workspace.storySettings = {
       storyFragmentCount: 1,
       storyLengthTierEnabled: false,
@@ -1346,23 +1284,8 @@ describe("AgentPanel", () => {
 
     utils.toggleStoryOptions();
     await flushPromises();
-    const precisionToggle = wrapper.find(".coomi-story-precision-field input[type=\"checkbox\"]");
-    expect(precisionToggle.exists()).toBe(true);
-    workspace.updateStorySettings.mockClear();
-    await precisionToggle.setValue(true);
-    await vi.waitFor(() => expect(workspace.updateStorySettings).toHaveBeenCalled());
-    expect(store.preciseWordCountEnabled).toBe(true);
-
-    const numberInputs = wrapper.findAll('.coomi-story-popover input[type="number"]');
-    expect(numberInputs).toHaveLength(2);
-    workspace.updateStorySettings.mockClear();
-    await numberInputs[1].setValue("4200");
-    await vi.waitFor(() => expect(workspace.updateStorySettings).toHaveBeenCalled());
-    expect(store.chapterWordCountTarget).toBe(4200);
-    expect(workspace.updateStorySettings.mock.calls.at(-1)?.[0]).toMatchObject({
-      chapterWordCountTarget: 4200,
-      preciseWordCountEnabled: true
-    });
+    expect(wrapper.find(".coomi-story-precision-field").exists()).toBe(false);
+    expect(wrapper.findAll(".coomi-story-tier-control button")).toHaveLength(3);
 
     const turn = wrapper.findComponent(CoomiClaudeTurn);
     expect(turn.exists()).toBe(true);
@@ -1381,10 +1304,10 @@ describe("AgentPanel", () => {
 
     const tierControl = wrapper.find('[role="radiogroup"][aria-label="本次续写篇幅"]');
     expect(tierControl.exists()).toBe(true);
-    expect(wrapper.text()).toContain("1片段/约2500字");
+    expect(wrapper.text()).toContain("1片段/中篇幅");
     await tierControl.findAll("button")[0].trigger("click");
     expect(useAgentStore().chapterLengthTier).toBe("short");
-    expect(wrapper.text()).toContain("1片段/约1500字");
+    expect(wrapper.text()).toContain("1片段/短篇幅");
     wrapper.unmount();
   });
 

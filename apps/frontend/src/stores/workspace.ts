@@ -702,9 +702,9 @@ export const useWorkspaceStore = defineStore("workspace", {
           chapterLengthTier:
             patch.chapterLengthTier
               ?? patch.chapter_length_tier
-              ?? this.storySettings.chapterLengthTier,
-          chapterWordCountTarget: patch.chapterWordCountTarget ?? patch.chapter_word_count_target ?? this.storySettings.chapterWordCountTarget,
-          preciseWordCountEnabled: patch.preciseWordCountEnabled ?? patch.precise_word_count_enabled ?? this.storySettings.preciseWordCountEnabled,
+              ?? (hasStoryWordCountPayload(patch)
+                ? normalizeChapterLengthTier(undefined, resolveChapterWordCountTarget(patch))
+                : this.storySettings.chapterLengthTier),
           continuityTrackingEnabled: patch.continuityTrackingEnabled ?? this.storySettings.continuityTrackingEnabled,
           storyCraftEnabled: patch.storyCraftEnabled ?? this.storySettings.storyCraftEnabled,
           storyChapterTemplateId:
@@ -2221,7 +2221,7 @@ function defaultStoryProjectSettings(settingsPath = ".storydex/config/project-se
       segmentExtension: ".md",
       maxSegmentsPerChapter: 3,
       storyFragmentCount: 1,
-      storyLengthTierEnabled: false,
+      storyLengthTierEnabled: true,
       chapterLengthTier: "medium",
       chapterWordCountTarget: DEFAULT_CHAPTER_WORD_COUNT_TARGET,
       preciseWordCountEnabled: false,
@@ -2269,8 +2269,6 @@ function normalizeStorySettingsPayload(
     payload.storyChapterTemplateId ?? payload.story_chapter_template_id
   );
   const autoUpdateVariables = normalizeBooleanFlag(payload.autoUpdateVariables, false);
-  const chapterWordCountTarget = resolveChapterWordCountTarget(payload);
-  const preciseWordCountEnabled = normalizeBooleanFlag(payload.preciseWordCountEnabled ?? payload.precise_word_count_enabled, false);
   const autoUpdateWiki = normalizeBooleanFlag(payload.autoUpdateWiki, false);
   const agentCommitPromptEnabled = normalizeBooleanFlag(payload.agentCommitPromptEnabled, true);
   const autoNameChapterDirectories = normalizeStoryAutoNameChapterDirectories(payload.autoNameChapterDirectories);
@@ -2291,8 +2289,6 @@ function normalizeStorySettingsPayload(
     story_fragment_count: storyFragmentCount,
     chapterLengthTier,
     chapter_length_tier: chapterLengthTier,
-    chapterWordCountTarget,
-    preciseWordCountEnabled,
     continuityTrackingEnabled: normalizeBooleanFlag(payload.continuityTrackingEnabled, true),
     storyCraftEnabled: normalizeBooleanFlag(payload.storyCraftEnabled, true),
     storyChapterTemplateId,

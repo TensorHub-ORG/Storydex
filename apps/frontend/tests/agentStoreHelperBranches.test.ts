@@ -112,8 +112,7 @@ describe("agent store helper fallback branches", () => {
       turnPlan: { selectedChapterTemplate: "tmpl-id" }
     }));
     expect(templateOnly).toContain("模板：tmpl-id");
-    // 1838: autoUpdateWiki false -> 变量后询问
-    expect(u.summarizeTurnContractPacket(packet({ updatePolicy: { autoUpdateWiki: false } }))).toContain("WIKI：变量后询问");
+    expect(u.summarizeTurnContractPacket(packet({ updatePolicy: { autoUpdateWiki: false } }))).toContain("WIKI：按任务处理");
     expect(u.summarizeTurnContractPacket(packet({ updatePolicy: { autoUpdateWiki: true } }))).toContain("WIKI：自动更新");
   });
 
@@ -134,7 +133,8 @@ describe("agent store helper fallback branches", () => {
     expect(many).toContain("另有 2 个片段");
     // 1869: writeToolApplied false note
     const writeNote = u.summarizeStoryGenerationValidationPacket(packet({ passed: false, writeToolApplied: false, fragments: [] }));
-    expect(writeNote).toContain("未成功执行受约束正文写入");
+    expect(writeNote).toContain("候选未写入");
+    expect(writeNote).not.toContain("正文基础检查通过");
   });
 
   it("summarizeContextAssembly source-kind fallback", () => {

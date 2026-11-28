@@ -84,6 +84,26 @@ describe("agent store deterministic helpers", () => {
     expect(strict).toContain("可接受：5400-6600 字");
   });
 
+  it("shows tier-only chapter requests and reports actual measurements after writing", () => {
+    const contract = u.summarizeTurnContractPacket(packet({
+      intentFrame: { primary: "story_generation" },
+      turnPlan: { chapterLengthTier: "short" }
+    }));
+    expect(contract).toContain("本次续写篇幅：短档");
+    expect(contract).toContain("正文保存后同步本地知识图谱");
+    expect(contract).not.toMatch(/目标|可接受/);
+    const result = packet({
+      chapterLengthTier: "short", actualWordCount: 1322, passed: true,
+      writeToolApplied: true, structurePassed: true, machineQualityPassed: true
+    });
+    expect(u.statusForPacket("StoryGenerationValidation", result)).toBe("success");
+    const summary = u.summarizeStoryGenerationValidationPacket(result);
+    expect(summary).toContain("章节已写入");
+    expect(summary).toContain("正文统计 1322 字");
+    expect(summary).toContain("篇幅方向：短档");
+    expect(summary).not.toMatch(/目标|命中|可接受/);
+  });
+
   it("uses the medium tier as the generation default and keeps legacy migration local", () => {
     setActivePinia(createPinia());
     const store = useAgentStore();
