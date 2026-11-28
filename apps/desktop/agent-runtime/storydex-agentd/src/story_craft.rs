@@ -229,7 +229,11 @@ impl ChapterPlan {
         if !self.perspective_movement.is_empty() {
             sections.push(format!("视角人物的理解：{}", self.perspective_movement));
         }
-        if let Some(focus) = self.foreshadowing_focus.as_deref().filter(|f| !f.is_empty()) {
+        if let Some(focus) = self
+            .foreshadowing_focus
+            .as_deref()
+            .filter(|f| !f.is_empty())
+        {
             sections.push(format!("伏笔照应：{focus}"));
         }
         if !self.dialogue_strategies.is_empty() {
@@ -264,7 +268,11 @@ impl ChapterPlan {
     /// invented past carried by the stylistic experiment.
     pub(crate) fn retrieval_text(&self) -> String {
         let mut terms = vec![self.viewpoint.clone(), self.scene_focus.clone()];
-        if let Some(focus) = self.foreshadowing_focus.as_deref().filter(|f| !f.is_empty()) {
+        if let Some(focus) = self
+            .foreshadowing_focus
+            .as_deref()
+            .filter(|f| !f.is_empty())
+        {
             terms.push(focus.to_owned());
         }
         terms.extend(self.required_events.iter().map(|item| item.quote.clone()));

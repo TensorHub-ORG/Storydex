@@ -795,7 +795,8 @@ mod tests {
                 "summary": "铜牌埋在树下，尚未回收。",
                 "status": "active", "characters": ["小雨"],
                 "sourcePath": plant, "quote": "小雨把铜牌埋进树下。"
-            }]}).to_string(),
+            }]})
+            .to_string(),
         )
         .expect("save plant");
         let payoff = "chapters/第9章/001.md";
@@ -810,7 +811,8 @@ mod tests {
                 "summary": "铜牌被挖出，伏笔回收。",
                 "status": "resolved", "characters": ["小雨"],
                 "sourcePath": payoff, "quote": "她挖出当年的铜牌。"
-            }]}).to_string(),
+            }]})
+            .to_string(),
         )
         .expect("save payoff");
         let view = read(root, "小雨 铜牌").expect("read");
@@ -842,12 +844,19 @@ mod tests {
                     "status": "resolved", "characters": ["小雨"],
                     "sourcePath": ch1, "quote": "小雨还了借来的船票。"
                 }
-            ]}).to_string(),
+            ]})
+            .to_string(),
         )
         .expect("save hinted");
         let view = read(root, "小雨").expect("read");
-        let hinted_pos = view.text.find("foreshadowing / 暗红底漆 / hinted").expect("hinted");
-        let resolved_pos = view.text.find("thread / 船票去向 / resolved").expect("resolved");
+        let hinted_pos = view
+            .text
+            .find("foreshadowing / 暗红底漆 / hinted")
+            .expect("hinted");
+        let resolved_pos = view
+            .text
+            .find("thread / 船票去向 / resolved")
+            .expect("resolved");
         assert!(hinted_pos < resolved_pos);
     }
     #[test]
@@ -866,7 +875,8 @@ mod tests {
                 "summary": "小雨看着远方。",
                 "status": "active", "characters": ["小雨"],
                 "sourcePath": source, "quote": "小雨看着远方。"
-            }]}).to_string(),
+            }]})
+            .to_string(),
         );
         assert!(result.is_err());
     }
