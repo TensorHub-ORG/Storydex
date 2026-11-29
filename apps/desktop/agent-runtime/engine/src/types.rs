@@ -72,6 +72,12 @@ impl ModelCapabilities {
             .map_or(derived, |limit| limit.min(derived))
             .min(self.effective_context_window())
     }
+
+    pub fn available_output_tokens(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> u64 {
+        self.effective_context_window()
+            .saturating_sub(crate::estimate_request_tokens("", messages, tools))
+            .min(self.max_output_tokens)
+    }
 }
 
 const fn default_context_window() -> u64 {
@@ -303,6 +309,8 @@ pub struct ModelResponse {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelResponseMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

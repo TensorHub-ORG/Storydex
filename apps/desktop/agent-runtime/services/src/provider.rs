@@ -308,6 +308,7 @@ impl HttpModelProvider {
             content,
             tool_calls,
             metadata: ModelResponseMetadata {
+                max_output_tokens: request.max_output_tokens,
                 response_model: optional_string(value.get("model")),
                 finish_reason: optional_string(value.pointer("/choices/0/finish_reason")),
                 response_status: None,
@@ -323,6 +324,7 @@ impl HttpModelProvider {
         &self,
         request: ModelRequest,
         observer: &dyn ModelStreamObserver,
+        output_limit: u64,
     ) -> Result<ModelResponse> {
         let endpoint = endpoint(&self.config.base_url, "chat/completions");
         let required_tool = request.required_tool.clone();
@@ -454,7 +456,7 @@ impl HttpModelProvider {
                         PROVIDER_STREAM_ATTEMPTS,
                         state.emitted_text_characters(),
                     );
-                    grow_output_token_budget(&mut body, "max_tokens");
+                    grow_output_token_budget(&mut body, "max_tokens", output_limit);
                     tokio::time::sleep(provider_stream_retry_delay(attempt)).await;
                 }
                 Ok(())
@@ -462,7 +464,7 @@ impl HttpModelProvider {
                         && attempt + 1 < PROVIDER_STREAM_ATTEMPTS =>
                 {
                     observer.on_provider_retry(attempt + 1, PROVIDER_STREAM_ATTEMPTS, 0);
-                    grow_output_token_budget(&mut body, "max_tokens");
+                    grow_output_token_budget(&mut body, "max_tokens", output_limit);
                     tokio::time::sleep(provider_stream_retry_delay(attempt)).await;
                 }
                 Ok(()) if is_empty_truncated_response(&state) => {
@@ -473,7 +475,10 @@ impl HttpModelProvider {
                 Ok(()) => {
                     let reset_text_characters = state.emitted_text_characters();
                     match state.finish() {
-                        Ok(response) => return Ok(response),
+                        Ok(mut response) => {
+                            response.metadata.max_output_tokens = Some(max_output_tokens);
+                            return Ok(response);
+                        }
                         Err(error)
                             if is_retryable_finish_error(&error)
                                 && attempt + 1 < PROVIDER_STREAM_ATTEMPTS =>
@@ -483,7 +488,7 @@ impl HttpModelProvider {
                                 PROVIDER_STREAM_ATTEMPTS,
                                 reset_text_characters,
                             );
-                            grow_output_token_budget(&mut body, "max_tokens");
+                            grow_output_token_budget(&mut body, "max_tokens", output_limit);
                             tokio::time::sleep(provider_stream_retry_delay(attempt)).await;
                         }
                         Err(error) => return Err(error),
@@ -726,6 +731,7 @@ impl HttpModelProvider {
             content,
             tool_calls,
             metadata: ModelResponseMetadata {
+                max_output_tokens: request.max_output_tokens,
                 response_model: optional_string(value.get("model")),
                 finish_reason: optional_string(value.pointer("/incomplete_details/reason")),
                 response_status: optional_string(value.get("status")),
@@ -741,6 +747,7 @@ impl HttpModelProvider {
         &self,
         request: ModelRequest,
         observer: &dyn ModelStreamObserver,
+        output_limit: u64,
     ) -> Result<ModelResponse> {
         let endpoint = endpoint(&self.config.base_url, "responses");
         let mut body = json!({
@@ -869,7 +876,7 @@ impl HttpModelProvider {
                         PROVIDER_STREAM_ATTEMPTS,
                         state.emitted_text_characters(),
                     );
-                    grow_output_token_budget(&mut body, "max_output_tokens");
+                    grow_output_token_budget(&mut body, "max_output_tokens", output_limit);
                     tokio::time::sleep(provider_stream_retry_delay(attempt)).await;
                 }
                 Ok(())
@@ -877,7 +884,7 @@ impl HttpModelProvider {
                         && attempt + 1 < PROVIDER_STREAM_ATTEMPTS =>
                 {
                     observer.on_provider_retry(attempt + 1, PROVIDER_STREAM_ATTEMPTS, 0);
-                    grow_output_token_budget(&mut body, "max_output_tokens");
+                    grow_output_token_budget(&mut body, "max_output_tokens", output_limit);
                     tokio::time::sleep(provider_stream_retry_delay(attempt)).await;
                 }
                 Ok(()) if is_empty_truncated_response(&state) => {
@@ -888,7 +895,10 @@ impl HttpModelProvider {
                 Ok(()) => {
                     let reset_text_characters = state.emitted_text_characters();
                     match state.finish() {
-                        Ok(response) => return Ok(response),
+                        Ok(mut response) => {
+                            response.metadata.max_output_tokens = Some(max_output_tokens);
+                            return Ok(response);
+                        }
                         Err(error)
                             if is_retryable_finish_error(&error)
                                 && attempt + 1 < PROVIDER_STREAM_ATTEMPTS =>
@@ -898,7 +908,7 @@ impl HttpModelProvider {
                                 PROVIDER_STREAM_ATTEMPTS,
                                 reset_text_characters,
                             );
-                            grow_output_token_budget(&mut body, "max_output_tokens");
+                            grow_output_token_budget(&mut body, "max_output_tokens", output_limit);
                             tokio::time::sleep(provider_stream_retry_delay(attempt)).await;
                         }
                         Err(error) => return Err(error),
@@ -1030,6 +1040,7 @@ impl HttpModelProvider {
                 reasoning_tokens: None,
             },
             metadata: ModelResponseMetadata {
+                max_output_tokens: request.max_output_tokens,
                 response_model: optional_string(value.get("model")),
                 finish_reason: optional_string(value.get("stop_reason")),
                 response_status: None,
@@ -1151,6 +1162,7 @@ impl HttpModelProvider {
                     .and_then(Value::as_u64),
             },
             metadata: ModelResponseMetadata {
+                max_output_tokens: request.max_output_tokens,
                 response_model: optional_string(
                     value
                         .get("modelVersion")
@@ -1165,17 +1177,28 @@ impl HttpModelProvider {
         })
     }
 
-    fn prepare_reasoning_request(&self, mut request: ModelRequest) -> Result<ModelRequest> {
+    fn prepare_request(&self, mut request: ModelRequest) -> Result<(ModelRequest, u64)> {
+        let capabilities = &self.config.capabilities;
+        let mut available = capabilities.available_output_tokens(&request.messages, &request.tools);
+        let requested = request
+            .max_output_tokens
+            .unwrap_or(PROVIDER_DEFAULT_MAX_OUTPUT_TOKENS);
         let plan = reasoning_request_plan_best_effort(
             &self.config,
             &request.model,
             request.reasoning_effort,
-            request.max_output_tokens,
+            Some(requested.min(available)),
         );
         if plan.control == ReasoningControlMode::Prompt {
             inject_reasoning_prompt(&mut request.messages, request.reasoning_effort);
+            available = capabilities.available_output_tokens(&request.messages, &request.tools);
         }
-        Ok(request)
+        anyhow::ensure!(
+            available > 0,
+            "模型上下文窗口已满，请缩短输入或调整模型设置"
+        );
+        request.max_output_tokens = Some(requested.min(available));
+        Ok((request, available))
     }
 
     async fn complete_prepared(&self, request: ModelRequest) -> Result<ModelResponse> {
@@ -2278,7 +2301,7 @@ impl ModelProvider for HttpModelProvider {
     }
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
-        let request = self.prepare_reasoning_request(request)?;
+        let (request, _) = self.prepare_request(request)?;
         self.complete_prepared(request).await
     }
 
@@ -2287,12 +2310,16 @@ impl ModelProvider for HttpModelProvider {
         request: ModelRequest,
         observer: &dyn ModelStreamObserver,
     ) -> Result<ModelResponse> {
-        let request = self.prepare_reasoning_request(request)?;
+        let (request, output_limit) = self.prepare_request(request)?;
         match self.config.kind {
             ProviderKind::OpenAiCompatible => {
-                self.openai_compatible_stream(request, observer).await
+                self.openai_compatible_stream(request, observer, output_limit)
+                    .await
             }
-            ProviderKind::OpenAiResponses => self.openai_responses_stream(request, observer).await,
+            ProviderKind::OpenAiResponses => {
+                self.openai_responses_stream(request, observer, output_limit)
+                    .await
+            }
             ProviderKind::AnthropicMessages | ProviderKind::GeminiNative => {
                 self.complete_prepared(request).await
             }
@@ -2602,7 +2629,7 @@ fn is_empty_truncated_response(state: &impl StreamRetryState) -> bool {
     state.truncated() && !state.saw_tool_calls() && state.emitted_text_characters() == 0
 }
 
-fn grow_output_token_budget(body: &mut Value, key: &str) {
+fn grow_output_token_budget(body: &mut Value, key: &str, output_limit: u64) {
     let current = body
         .get(key)
         .and_then(Value::as_u64)
@@ -2611,7 +2638,9 @@ fn grow_output_token_budget(body: &mut Value, key: &str) {
         current
             .max(PROVIDER_DEFAULT_MAX_OUTPUT_TOKENS)
             .saturating_mul(2)
-            .min(PROVIDER_MAX_RETRY_OUTPUT_TOKENS),
+            .min(PROVIDER_MAX_RETRY_OUTPUT_TOKENS)
+            .max(current)
+            .min(output_limit),
     );
 }
 
@@ -2861,6 +2890,7 @@ impl ChatStreamState {
             })
             .collect::<Result<Vec<_>>>()?;
         let metadata = ModelResponseMetadata {
+            max_output_tokens: None,
             response_model: self.response_model.clone(),
             finish_reason: self.finish_reason.clone(),
             response_status: None,
@@ -3146,6 +3176,7 @@ impl ResponsesStreamState {
                 usage: self.usage,
                 streamed: true,
                 metadata: ModelResponseMetadata {
+                    max_output_tokens: None,
                     response_model: self.response_model,
                     finish_reason: self.finish_reason,
                     response_status: self.response_status,
@@ -3178,6 +3209,7 @@ impl ResponsesStreamState {
             streamed: true,
             provider_items: self.provider_items.into_values().collect(),
             metadata: ModelResponseMetadata {
+                max_output_tokens: None,
                 response_model: self.response_model,
                 finish_reason: self.finish_reason,
                 response_status: self.response_status,
@@ -5321,6 +5353,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_budget_respects_configured_limits_and_input() {
+        let mut config = reasoning_provider(ProviderKind::OpenAiCompatible, "test-model");
+        config.capabilities.max_output_tokens = 4_096;
+        config.capabilities.context_window = 8_192;
+        let provider = HttpModelProvider::new(config).expect("provider");
+        let mut request = responses_test_request();
+        request.max_output_tokens = Some(65_536);
+        let (mut request, available) = provider.prepare_request(request).expect("short input");
+        assert_eq!(available, 4_096);
+        assert_eq!(request.max_output_tokens, Some(4_096));
+        request.messages = vec![ChatMessage::user("x".repeat(24_000))];
+        let (mut request, available) = provider.prepare_request(request).expect("long input");
+        assert!((1..4_096).contains(&available));
+        assert_eq!(request.max_output_tokens, Some(available));
+        request.messages = vec![ChatMessage::user("x".repeat(40_000))];
+        assert!(provider.prepare_request(request).is_err());
+    }
+
     fn completed_responses_tool() -> Vec<Value> {
         vec![
             json!({"type": "response.output_item.done", "output_index": 0, "item": {
@@ -5376,7 +5427,7 @@ mod tests {
 
     #[tokio::test]
     async fn responses_incomplete_budget_retries_with_larger_limit_and_resets_lead_in() {
-        let (provider, server) = responses_sse_fixture(vec![
+        let (mut provider, server) = responses_sse_fixture(vec![
             vec![
                 json!({"type": "response.output_text.delta", "delta": "开始"}),
                 json!({"type": "response.output_item.added", "output_index": 0, "item": {
@@ -5386,6 +5437,7 @@ mod tests {
             ],
             completed_responses_tool(),
         ]);
+        provider.config.capabilities.max_output_tokens = 24_000;
         let observer = CountingRetryObserver::default();
         let result = provider
             .complete_stream(responses_test_request(), &observer)
@@ -5393,7 +5445,8 @@ mod tests {
             .expect("retry succeeds");
         let requests = server.join().expect("fixture server");
         assert_eq!(requests[0]["max_output_tokens"], 16384);
-        assert_eq!(requests[1]["max_output_tokens"], 32768);
+        assert_eq!(requests[1]["max_output_tokens"], 24_000);
+        assert_eq!(result.metadata.max_output_tokens, Some(24_000));
         assert_eq!(result.tool_calls[0].id, "replacement");
         assert_eq!(
             *observer.reset_text_characters.lock().expect("test fixture"),
@@ -5540,7 +5593,7 @@ mod tests {
         .expect("retry provider");
         let observer = CountingRetryObserver::default();
         let response = provider
-            .openai_compatible_stream(
+            .complete_stream(
                 ModelRequest {
                     model: "test-model".into(),
                     messages: vec![ChatMessage::user("hi")],
@@ -5654,7 +5707,7 @@ mod tests {
         .expect("no-retry provider");
         let observer = CountingRetryObserver::default();
         let response = provider
-            .openai_compatible_stream(
+            .complete_stream(
                 ModelRequest {
                     model: "test-model".into(),
                     messages: vec![ChatMessage::user("hi")],
@@ -5752,7 +5805,10 @@ mod tests {
             base_url,
             model: "test-model".into(),
             fast_model: None,
-            capabilities: ModelCapabilities::default(),
+            capabilities: ModelCapabilities {
+                max_output_tokens: 32_768,
+                ..ModelCapabilities::default()
+            },
             supports_reasoning_effort: None,
             reasoning_prompt_fallback: None,
             reasoning_effort_map: BTreeMap::new(),
@@ -5762,7 +5818,7 @@ mod tests {
         .expect("invalid-args provider");
         let observer = CountingRetryObserver::default();
         let response = provider
-            .openai_compatible_stream(
+            .complete_stream(
                 ModelRequest {
                     model: "test-model".into(),
                     messages: vec![ChatMessage::user("write a file")],
@@ -5860,7 +5916,7 @@ mod tests {
         .expect("length-truncate provider");
         let observer = CountingRetryObserver::default();
         let response = provider
-            .openai_compatible_stream(
+            .complete_stream(
                 ModelRequest {
                     model: "test-model".into(),
                     messages: vec![ChatMessage::user("write a file")],
@@ -5946,7 +6002,10 @@ mod tests {
             base_url,
             model: "test-model".into(),
             fast_model: None,
-            capabilities: ModelCapabilities::default(),
+            capabilities: ModelCapabilities {
+                max_output_tokens: 32_768,
+                ..ModelCapabilities::default()
+            },
             supports_reasoning_effort: None,
             reasoning_prompt_fallback: None,
             reasoning_effort_map: BTreeMap::new(),
@@ -5956,7 +6015,7 @@ mod tests {
         .expect("reasoning-truncate provider");
         let observer = CountingRetryObserver::default();
         let response = provider
-            .openai_compatible_stream(
+            .complete_stream(
                 ModelRequest {
                     model: "test-model".into(),
                     messages: vec![ChatMessage::user("continue")],
@@ -6053,7 +6112,7 @@ mod tests {
         .expect("text-then-invalid provider");
         let observer = CountingRetryObserver::default();
         let response = provider
-            .openai_compatible_stream(
+            .complete_stream(
                 ModelRequest {
                     model: "test-model".into(),
                     messages: vec![ChatMessage::user("write a file")],

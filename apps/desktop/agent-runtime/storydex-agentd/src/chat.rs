@@ -296,6 +296,7 @@ pub(crate) struct ProviderIdentity {
     pub(crate) id: String,
     pub(crate) model: String,
     pub(crate) display: String,
+    pub(crate) capabilities: coomi_engine::ModelCapabilities,
 }
 
 struct ChatExecution {
@@ -2122,6 +2123,7 @@ fn provider_identity(state: &AppState) -> anyhow::Result<ProviderIdentity> {
         id: provider.id,
         model: provider.model,
         display: provider.display,
+        capabilities: provider.capabilities,
     })
 }
 
@@ -2954,6 +2956,7 @@ async fn dispatch_storydex_wiki_query(
         .clamp(1, 30) as usize;
     let query = crate::project::WikiGraphQuery {
         workspace_root: workspace.to_string_lossy().into_owned(),
+        snapshot_only: true,
         q: query,
         category: String::new(),
         entry_id,
@@ -4320,16 +4323,24 @@ mod tests {
         )
         .expect("state");
 
-        let resolved = dispatch_storydex_tool(
-            &state,
-            &workspace,
-            None,
-            &json!({
-                "name": "StorydexWikiQuery",
-                "arguments": {"query": "Hero", "limit": 3}
-            }),
-        )
-        .await;
+        let tool = json!({
+            "name": "StorydexWikiQuery",
+            "arguments": {"query": "Hero", "limit": 3}
+        });
+        let missing = dispatch_storydex_tool(&state, &workspace, None, &tool).await;
+        assert_eq!(missing["success"], false);
+        assert!(
+            missing["output"]
+                .as_str()
+                .expect("message")
+                .contains("还没有已保存的知识图谱")
+        );
+        assert!(!workspace.join(".storydex").exists());
+        coomi_services::StorydexKnowledge::new(&workspace)
+            .expect("knowledge")
+            .sync(false)
+            .expect("create projection");
+        let resolved = dispatch_storydex_tool(&state, &workspace, None, &tool).await;
         assert_eq!(resolved["success"], true);
         let output = resolved["output"].as_str().expect("structured output");
         let result: Value = serde_json::from_str(output).expect("decode WIKI output");

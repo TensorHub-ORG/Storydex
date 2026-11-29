@@ -4,6 +4,8 @@ use crate::chat::ProviderIdentity;
 use crate::chat::StoryGenerationOptions;
 use crate::chat::with_event_identity;
 use anyhow::{Context, Result, bail, ensure};
+use coomi_engine::{ChatMessage, ModelCapabilities};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -23,11 +25,41 @@ const CONTINUITY_OUTPUT_BUDGET: u64 = 16_384;
 const STORY_OUTPUT_TOKEN_BUDGET: u64 = 32_768;
 const STORY_OUTPUT_RECOVERY_TOKEN_BUDGET: u64 = 65_536;
 
-fn story_output_token_budget() -> u64 {
-    STORY_OUTPUT_TOKEN_BUDGET
+fn story_output_token_budget(
+    request: &Value,
+    capabilities: &ModelCapabilities,
+    preferred: u64,
+) -> u64 {
+    let messages = Vec::<ChatMessage>::deserialize(&request["messages"]).expect("story messages");
+    preferred.min(capabilities.available_output_tokens(&messages, &[]))
+}
+
+async fn complete_story_request<F, Fut>(
+    mut request: Value,
+    budget: u64,
+    complete: &mut F,
+) -> Result<Value>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    ensure!(
+        budget > 0,
+        "本次输入已占满模型的有效上下文或模型未配置可用输出额度，无法发起生成。"
+    );
+    request["maxOutputTokens"] = json!(budget);
+    complete(request).await
 }
 
 const CHAPTER_PROSE_GUIDANCE: &str = "让本章要求通过人物带着各自顾虑与心气的行动、对话和后果自然发生，不写一问一答平直交代。关键处写出什么触动了人物、他当时的真实心绪（用自由间接引语或行动透出，不必旁白解释），以及对方为什么绕弯、沉默或反驳；交锋时分清谁目击、谁追问、谁回避，换人开口给清楚线索。已交接物件、未兑现承诺和上章余波要接得上。按篇幅档位安排详略，常规事务简洁带过，留出生活呼吸感，写到作者指定的落点收束。只输出完整正文。";
+
+fn completion_output_budget(completion: &Value, requested: u64) -> u64 {
+    completion
+        .pointer("/metadata/maxOutputTokens")
+        .and_then(Value::as_u64)
+        .filter(|budget| *budget > 0)
+        .unwrap_or(requested)
+}
 
 fn completion_is_truncated(completion: &Value, budget: u64) -> bool {
     let reason = completion
@@ -181,7 +213,6 @@ where
     } else {
         ""
     };
-    let initial_output_budget = story_output_token_budget();
     let mut context = match payload.story_context.as_ref() {
         Some(context) => context.clone(),
         None => crate::story_context::prepare(workspace, payload)?,
@@ -215,7 +246,6 @@ where
             },
             {"role": "user", "content": user_prompt}
         ],
-        "maxOutputTokens": initial_output_budget,
         "reasoningEffort": payload.reasoning_effort,
         "tools": []
     });
@@ -295,13 +325,20 @@ where
             {"role": "system", "content": crate::story_craft::PLAN_GUIDANCE},
             {"role": "user", "content": format!("本书写作要求：\n{}\n\n项目依据：\n{}\n\n作者本次要求：\n{}\n{}", context.preset, context.references, payload.prompt, tier_prompt(tier))}
         ]);
-        request["maxOutputTokens"] = json!(crate::story_craft::OUTPUT_BUDGET);
         request["reasoningEffort"] = json!("low");
-        let result = complete(request).await;
-        let metadata = craft_completion_metadata(&result, crate::story_craft::OUTPUT_BUDGET);
+        let plan_budget = story_output_token_budget(
+            &request,
+            &identity.capabilities,
+            crate::story_craft::OUTPUT_BUDGET,
+        );
+        let result = complete_story_request(request, plan_budget, &mut complete).await;
+        let plan_budget = result.as_ref().map_or(plan_budget, |value| {
+            completion_output_budget(value, plan_budget)
+        });
+        let metadata = craft_completion_metadata(&result, plan_budget);
         let planned = result.and_then(|value| {
             ensure!(
-                !completion_is_truncated(&value, crate::story_craft::OUTPUT_BUDGET),
+                !completion_is_truncated(&value, plan_budget),
                 "构思输出未完成"
             );
             let plan =
@@ -372,7 +409,7 @@ where
             }
         };
         let mut phase = json!({"phase": "story_craft_plan", "label": "本章构思", "status": status,
-            "detail": detail, "providerAttempts": 1, "elapsedMs": started.elapsed().as_millis(),
+            "detail": detail, "providerAttempts": u64::from(plan_budget > 0), "elapsedMs": started.elapsed().as_millis(),
             "plan": plan, "contextAssembly": context.trace()});
         phase.as_object_mut().expect("phase").extend(metadata);
         emit(
@@ -405,7 +442,18 @@ where
             .await;
         }
     }
-    let completion = match complete(provider_request.clone()).await {
+    let initial_output_budget = story_output_token_budget(
+        &provider_request,
+        &identity.capabilities,
+        STORY_OUTPUT_TOKEN_BUDGET,
+    );
+    let completion = match complete_story_request(
+        provider_request.clone(),
+        initial_output_budget,
+        &mut complete,
+    )
+    .await
+    {
         Ok(value) => {
             emit_story_provider_attempt(sender, trace_events, trace_id, session_id, "success", "")
                 .await?;
@@ -419,7 +467,7 @@ where
                 session_id,
                 tier,
                 provider_mode(state),
-                1,
+                u64::from(initial_output_budget > 0),
             )
             .await?;
             let reason = cancellation.reason();
@@ -438,15 +486,17 @@ where
             });
         }
         Err(error) => {
-            emit_story_provider_attempt(
-                sender,
-                trace_events,
-                trace_id,
-                session_id,
-                "error",
-                "story_generation_provider_error",
-            )
-            .await?;
+            if initial_output_budget > 0 {
+                emit_story_provider_attempt(
+                    sender,
+                    trace_events,
+                    trace_id,
+                    session_id,
+                    "error",
+                    "story_generation_provider_error",
+                )
+                .await?;
+            }
             emit_story_accounting(
                 sender,
                 trace_events,
@@ -454,7 +504,7 @@ where
                 session_id,
                 tier,
                 provider_mode(state),
-                1,
+                u64::from(initial_output_budget > 0),
             )
             .await?;
             emit(
@@ -478,6 +528,7 @@ where
             });
         }
     };
+    let initial_output_budget = completion_output_budget(&completion, initial_output_budget);
     let mut content = completion
         .get("content")
         .and_then(Value::as_str)
@@ -549,22 +600,31 @@ where
             )
             .await;
         }
+        let recovery_budget = story_output_token_budget(
+            &provider_request,
+            &identity.capabilities,
+            STORY_OUTPUT_RECOVERY_TOKEN_BUDGET,
+        );
         emit(
             sender,
             trace_events,
             "TurnPhase",
             json!({
                 "phase": "story_output_recovery", "label": "正在恢复未完成的正文",
-                "detail": "上次没有返回完整正文，将使用更大的输出预算重新生成一次。",
+                "detail": format!("上次没有返回完整正文，将重新生成一次，申请的输出额度为 {recovery_budget} tokens。"),
+                "requestedMaxOutputTokens": recovery_budget,
                 "status": "running", "providerAttempts": 1
             }),
             trace_id,
             session_id,
         )
         .await?;
-        provider_request["maxOutputTokens"] = json!(STORY_OUTPUT_RECOVERY_TOKEN_BUDGET);
         provider_attempts += 1;
-        let recovery = complete(provider_request.clone()).await;
+        let recovery =
+            complete_story_request(provider_request.clone(), recovery_budget, &mut complete).await;
+        let recovery_budget = recovery.as_ref().map_or(recovery_budget, |value| {
+            completion_output_budget(value, recovery_budget)
+        });
         if cancellation.is_cancelled() {
             emit_story_accounting(
                 sender,
@@ -592,6 +652,7 @@ where
             json!({
                 "purpose": "story_output_recovery", "attempt": 2,
                 "outcome": if recovery.is_ok() { "success" } else { "error" },
+                "maxOutputTokens": recovery_budget,
                 "retryScheduled": false,
             }),
             trace_id,
@@ -608,11 +669,7 @@ where
                 };
                 let mut revised_validation =
                     validate_candidate(&revised, &targets, &revised_fragments, provider_mode, tier);
-                annotate_completion(
-                    &mut revised_validation,
-                    &value,
-                    STORY_OUTPUT_RECOVERY_TOKEN_BUDGET,
-                );
+                annotate_completion(&mut revised_validation, &value, recovery_budget);
                 if revised_validation["passed"] == true {
                     content = revised;
                     fragments = revised_fragments;
@@ -863,6 +920,7 @@ where
         let mut reasoning_plan = Value::Null;
         let mut response_metadata = Value::Null;
         let mut record_paths = Vec::new();
+        let mut continuity_budget = None;
         let result = match prepared {
             Ok((path, record, chapter)) if !cancellation.is_cancelled() => {
                 emit(sender, trace_events, "TurnPhase", json!({
@@ -877,11 +935,18 @@ where
                     {"role": "system", "content": crate::story_continuity::COMPACT_EXTRACTION_GUIDANCE},
                     {"role": "user", "content": format!("已有观察仅用于理解和沿用名称，不得抄成新增事实：\n{prior}\n\n只整理以下已保存正文：\n{chapter}")}
                 ]);
-                request["maxOutputTokens"] = json!(CONTINUITY_OUTPUT_BUDGET);
                 request["reasoningEffort"] = json!("low");
-                attempted = true;
-                match complete(request).await {
+                let budget = story_output_token_budget(
+                    &request,
+                    &identity.capabilities,
+                    CONTINUITY_OUTPUT_BUDGET,
+                );
+                continuity_budget = Some(budget);
+                attempted = budget > 0;
+                match complete_story_request(request, budget, &mut complete).await {
                     Ok(completion) => {
+                        let budget = completion_output_budget(&completion, budget);
+                        continuity_budget = Some(budget);
                         usage = completion.get("usage").cloned().unwrap_or(Value::Null);
                         reasoning_plan = completion
                             .get("reasoningRequestPlan")
@@ -889,7 +954,7 @@ where
                             .unwrap_or(Value::Null);
                         response_metadata =
                             completion.get("metadata").cloned().unwrap_or(Value::Null);
-                        if completion_is_truncated(&completion, CONTINUITY_OUTPUT_BUDGET)
+                        if completion_is_truncated(&completion, budget)
                             || cancellation.is_cancelled()
                         {
                             Err(anyhow::anyhow!("整理已取消或输出未完成"))
@@ -961,7 +1026,7 @@ where
             json!({
                 "phase": "story_continuity", "label": "人物与线索记录", "status": status,
                 "detail": detail, "providerAttempts": u64::from(attempted), "usage": usage,
-                "maxOutputTokens": CONTINUITY_OUTPUT_BUDGET, "reasoningRequestPlan": reasoning_plan, "responseMetadata": response_metadata,
+                "maxOutputTokens": continuity_budget, "reasoningRequestPlan": reasoning_plan, "responseMetadata": response_metadata,
                 "elapsedMs": started.elapsed().as_millis(), "writtenPaths": record_paths,
             }),
             trace_id,
@@ -970,25 +1035,41 @@ where
         .await?;
     }
     let knowledge_sync_started = Instant::now();
-    emit(
-        sender,
-        trace_events,
-        "TurnPhase",
-        json!({
-            "phase": "story_knowledge_sync",
-            "label": "同步知识图谱",
-            "status": "running",
-            "detail": "根据已保存正文和可核验的续写观察更新本地知识图谱。",
-            "providerAttempts": 0,
-        }),
-        trace_id,
-        session_id,
-    )
-    .await?;
-    let (knowledge_status, knowledge_detail, knowledge_payload, knowledge_note) =
-        match coomi_services::StorydexKnowledge::new(workspace)
-            .and_then(|knowledge| knowledge.sync(false))
-        {
+    let knowledge = coomi_services::StorydexKnowledge::new(workspace).and_then(|knowledge| {
+        let targets = knowledge.sync_write_targets()?;
+        ensure_story_targets_are_authorized(payload, workspace, &targets)
+            .context("本轮写入范围未覆盖知识图谱所需的文件和目录")?;
+        Ok(knowledge)
+    });
+    if knowledge.is_ok() && !cancellation.is_cancelled() {
+        emit(
+            sender,
+            trace_events,
+            "TurnPhase",
+            json!({
+                "phase": "story_knowledge_sync",
+                "label": "同步知识图谱",
+                "status": "running",
+                "detail": "根据已保存正文和可核验的续写观察更新本地知识图谱。",
+                "providerAttempts": 0,
+            }),
+            trace_id,
+            session_id,
+        )
+        .await?;
+    }
+    let (knowledge_status, knowledge_detail, knowledge_payload) = match knowledge {
+        _ if cancellation.is_cancelled() => (
+            "skipped",
+            "正文已保存，本次任务已取消，已跳过知识图谱同步。".to_owned(),
+            Value::Null,
+        ),
+        Err(error) => (
+            "skipped",
+            format!("正文已保存，已跳过知识图谱同步：{error}。"),
+            Value::Null,
+        ),
+        Ok(knowledge) => match knowledge.sync(false) {
             Ok(payload) => {
                 let revision = payload["knowledgeRevision"].as_u64().unwrap_or_default();
                 let observation_count = payload["sourceStats"]["continuityObservations"]
@@ -1003,18 +1084,16 @@ where
                         "知识图谱已更新到版本 {revision}，可核验剧情观察 {observation_count} 条。"
                     )
                 };
-                ("success", detail.clone(), payload, format!("\n{detail}"))
+                ("success", detail, payload)
             }
-            Err(error) => {
-                let detail = format!("正文已保存，知识图谱未更新：{error:#}");
-                (
-                    "warning",
-                    detail.clone(),
-                    Value::Null,
-                    format!("\n{detail}"),
-                )
-            }
-        };
+            Err(error) => (
+                "warning",
+                format!("正文已保存，知识图谱未更新：{error:#}"),
+                Value::Null,
+            ),
+        },
+    };
+    let knowledge_note = format!("\n{knowledge_detail}");
     emit(
         sender,
         trace_events,
@@ -1023,6 +1102,7 @@ where
             "phase": "story_knowledge_sync",
             "label": "知识图谱",
             "status": knowledge_status,
+            "workspaceRoot": payload.workspace_root,
             "detail": knowledge_detail,
             "providerAttempts": 0,
             "elapsedMs": knowledge_sync_started.elapsed().as_millis(),
@@ -1810,6 +1890,8 @@ mod tests {
             let (mut payload, mut options) = story_request("short");
             options.story_craft_enabled = scenario != "disabled";
             options.continuity_tracking_enabled = scenario == "continuity";
+            let mut identity = provider_identity();
+            identity.capabilities.max_output_tokens = 4_096;
             if options.continuity_tracking_enabled {
                 payload.allowed_write_roots = vec![".".into()];
             }
@@ -1829,17 +1911,17 @@ mod tests {
             })
             .to_string();
             let outcome = run_create_new_with_completion(
-                &state, &payload, &options, &workspace, "trace", "session", &provider_identity(),
+                &state, &payload, &options, &workspace, "trace", "session", &identity,
                 &cancellation, &sender, &mut events, |request| {
                     calls += 1;
                     assert_eq!(request["provider"], "OPENCODE");
+                    assert_eq!(request["maxOutputTokens"], 4_096);
                     let system = request["messages"][0]["content"].as_str().expect("system prompt");
                     let input = request["messages"][1]["content"].as_str().expect("input");
                     let is_plan = system == crate::story_craft::PLAN_GUIDANCE;
                     let content = if is_plan {
                         stages.push("plan");
                         assert!(!target.exists());
-                        assert_eq!(request["maxOutputTokens"], crate::story_craft::OUTPUT_BUDGET);
                         if scenario == "cancel_plan" { cancellation.cancel("user_cancelled"); }
                         if scenario == "plan_error" {
                             return std::future::ready(Err(anyhow::anyhow!("provider unavailable")));
@@ -1848,7 +1930,6 @@ mod tests {
                     } else if options.continuity_tracking_enabled && calls == 3 {
                         stages.push("continuity");
                         assert_eq!(fs::read_to_string(&target).expect("prose already saved"), serialized_story_content(prose));
-                        assert_eq!(request["maxOutputTokens"], CONTINUITY_OUTPUT_BUDGET);
                         assert!(input.contains("[S1]"));
                         json!({"entries":[{
                             "kind":"character", "key":"周宁", "summary":"周宁已把木料搬到戏台边。",
@@ -1866,8 +1947,8 @@ mod tests {
                     };
                     std::future::ready(Ok(json!({
                         "content":content, "providerMode":"replay",
-                        "metadata":{"finishReason":if is_plan && scenario == "truncated_plan" {"length"} else {"stop"}},
-                        "usage":{"input_tokens":100,"output_tokens":100},
+                        "metadata":{"maxOutputTokens":2_048,"finishReason":if is_plan && scenario == "truncated_plan" {""} else {"stop"}},
+                        "usage":{"input_tokens":100,"output_tokens":if is_plan && scenario == "truncated_plan" {2_048} else {100}},
                     })))
                 },
             ).await.expect("run");
@@ -1942,9 +2023,24 @@ mod tests {
                         .expect("failed plan recorded")
                         .1;
                     assert_eq!(phase["status"], "warning");
+                    assert_eq!(
+                        phase["maxOutputTokens"],
+                        if scenario == "plan_error" {
+                            4_096
+                        } else {
+                            2_048
+                        }
+                    );
                     assert_eq!(phase["usage"].is_null(), scenario == "plan_error");
                 }
                 if scenario == "continuity" {
+                    let phase = events
+                        .iter()
+                        .find(|(_, value)| {
+                            value["phase"] == "story_continuity" && value["providerAttempts"] == 1
+                        })
+                        .expect("continuity accounting");
+                    assert_eq!(phase.1["maxOutputTokens"], 2_048);
                     let view =
                         crate::story_continuity::read(&workspace, "周宁").expect("continuity");
                     assert!(view.text.contains("周宁已把木料搬到戏台边"));
@@ -1978,7 +2074,10 @@ mod tests {
             )
             .expect("state");
             let (mut payload, mut options) = story_request("short");
-            if scenario != "scope" {
+            if scenario == "success" {
+                payload.capability_mode = "workspace_write".into();
+                payload.allowed_write_roots.clear();
+            } else if scenario != "scope" {
                 payload.allowed_write_roots = vec![".".into()];
             }
             options.continuity_tracking_enabled = scenario != "disabled";
@@ -2008,10 +2107,28 @@ mod tests {
                     }
                 };
                 std::future::ready(Ok(json!({"content": content, "providerMode": "replay", "usage": {"input_tokens": 80, "output_tokens": 30},
-                    "metadata": {"finishReason": if calls == 2 && scenario == "truncated" { "max_output_tokens" } else { "stop" }}})))
+                    "metadata": {"maxOutputTokens": 30, "finishReason": if calls == 2 && scenario == "truncated" { "" } else { "stop" }}})))
             }).await.expect("run");
             assert_eq!(outcome.terminal_event, "AgentCompleted", "{scenario}");
             assert!(workspace.join(source).is_file());
+            let sync_statuses = events
+                .iter()
+                .filter(|(_, value)| value["phase"] == "story_knowledge_sync")
+                .filter_map(|(_, value)| value["status"].as_str())
+                .collect::<Vec<_>>();
+            if matches!(scenario, "scope" | "cancelled") {
+                assert_eq!(sync_statuses, ["skipped"], "{scenario}");
+                assert!(outcome.reply.contains("已跳过知识图谱同步"));
+                assert!(!workspace.join(".storydex/wiki").exists());
+                assert!(!workspace.join(".storydex/knowledge").exists());
+            } else {
+                assert_eq!(sync_statuses, ["running", "success"], "{scenario}");
+                assert!(
+                    workspace
+                        .join(".storydex/wiki/knowledge_graph.json")
+                        .is_file()
+                );
+            }
             let writes = events
                 .iter()
                 .filter(|(name, value)| {
@@ -2087,6 +2204,43 @@ mod tests {
     }
     use tempfile::tempdir;
 
+    #[test]
+    fn knowledge_sync_scope_covers_projection_metadata_and_transaction_directories() {
+        let directory = tempdir().expect("workspace");
+        let workspace = directory.path().canonicalize().expect("root");
+        let roots = [
+            ".storydex/wiki",
+            ".storydex/knowledge",
+            ".storydex/.agent/locks",
+            ".storydex/.agent/temp/wiki-atomic",
+        ];
+        for root in roots {
+            fs::create_dir_all(workspace.join(root)).expect("write root");
+        }
+        let targets = coomi_services::StorydexKnowledge::new(&workspace)
+            .expect("knowledge")
+            .sync_write_targets()
+            .expect("sync paths");
+        for path in [
+            ".storydex/knowledge/source-identities.json",
+            ".storydex/knowledge/relation-reviews.json",
+            ".storydex/wiki/projection_status.json",
+        ] {
+            assert!(targets.contains(&workspace.join(path)), "{path}");
+        }
+        let (mut payload, _) = story_request("short");
+        payload.allowed_write_roots = roots.iter().map(|root| (*root).to_owned()).collect();
+        assert!(ensure_story_targets_are_authorized(&payload, &workspace, &targets).is_ok());
+        for missing in roots {
+            payload.allowed_write_roots = roots
+                .iter()
+                .filter(|root| **root != missing)
+                .map(|root| (*root).to_owned())
+                .collect();
+            assert!(ensure_story_targets_are_authorized(&payload, &workspace, &targets).is_err());
+        }
+    }
+
     fn story_request(tier: &str) -> (ChatStreamRequest, StoryGenerationOptions) {
         let payload = serde_json::from_value(json!({
             "prompt": format!("generate a {tier} chapter"),
@@ -2112,6 +2266,10 @@ mod tests {
             id: "OPENCODE".to_owned(),
             model: "deepseek-v4-flash".to_owned(),
             display: "OpenCode".to_owned(),
+            capabilities: ModelCapabilities {
+                max_output_tokens: STORY_OUTPUT_RECOVERY_TOKEN_BUDGET,
+                ..ModelCapabilities::default()
+            },
         }
     }
 
@@ -2606,9 +2764,80 @@ mod tests {
     }
 
     #[test]
-    fn completion_token_budget_is_independent_of_length_tier() {
-        assert_eq!(story_output_token_budget(), STORY_OUTPUT_TOKEN_BUDGET);
-        assert_eq!(STORY_OUTPUT_RECOVERY_TOKEN_BUDGET, 65_536);
+    fn stage_budget_reserves_input_space_in_the_effective_context() {
+        let mut capabilities = ModelCapabilities {
+            context_window: 200,
+            effective_context_window_percent: 50,
+            max_output_tokens: 500,
+            ..ModelCapabilities::default()
+        };
+        let request = json!({"messages":[{"role":"user","content":"abcd"}]});
+        let input = coomi_engine::estimate_request_tokens("", &[ChatMessage::user("abcd")], &[]);
+        assert_eq!(
+            story_output_token_budget(&request, &capabilities, 500),
+            100 - input
+        );
+        assert_eq!(story_output_token_budget(&request, &capabilities, 12), 12);
+        capabilities.max_output_tokens = 4;
+        assert_eq!(story_output_token_budget(&request, &capabilities, 500), 4);
+        capabilities.context_window = 1;
+        assert_eq!(story_output_token_budget(&request, &capabilities, 500), 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_context_skips_model_calls() {
+        let directory = tempdir().expect("workspace");
+        let workspace = directory.path().canonicalize().expect("root");
+        let state = AppState::with_paths(
+            "token",
+            directory.path().join("home"),
+            directory.path().join("bridge"),
+            Some(workspace.clone()),
+            None,
+        )
+        .expect("state");
+        let (payload, mut options) = story_request("medium");
+        options.story_craft_enabled = true;
+        let mut identity = provider_identity();
+        identity.capabilities.context_window = 1;
+        let (sender, _receiver) = mpsc::channel(32);
+        let mut events = Vec::new();
+        let mut calls = 0;
+        let outcome = run_create_new_with_completion(
+            &state,
+            &payload,
+            &options,
+            &workspace,
+            "trace",
+            "session",
+            &identity,
+            &crate::execution::ExecutionCancellation::default(),
+            &sender,
+            &mut events,
+            |_| {
+                calls += 1;
+                std::future::ready(Ok(json!({"content":"正文"})))
+            },
+        )
+        .await
+        .expect("outcome");
+        assert_eq!(calls, 0);
+        assert_eq!(outcome.terminal_event, "AgentError");
+        let accounting = events
+            .iter()
+            .find(|(name, _)| name == "StoryCallAccounting")
+            .expect("call accounting");
+        assert_eq!(accounting.1["providerAttempts"], 0);
+        assert!(events.iter().any(|(name, value)| {
+            name == "AgentError"
+                && value["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("上下文"))
+        }));
+    }
+
+    #[test]
+    fn completion_detects_truncation_from_the_finish_reason_or_output_budget() {
         assert!(completion_is_truncated(
             &json!({"metadata": {"finishReason": "length"}}),
             100
@@ -2691,11 +2920,12 @@ mod tests {
         assert!(validation.get("hardMinimum").is_none());
     }
     #[tokio::test]
-    async fn output_recovery_uses_a_larger_token_budget_without_length_targets() {
+    async fn output_recovery_respects_model_limits_without_length_targets() {
         for (initial, initial_reason, recovered, recovered_reason, should_write) in [
             ("正文尚未结束", "length", "正文已经自然收束。", "stop", true),
             ("", "stop", "恢复后的完整正文。", "stop", true),
             ("正文尚未结束", "length", "仍然未结束", "length", false),
+            ("网关无结束原因的半稿", "", "恢复后仍是半稿", "", false),
             ("短章完整。", "stop", "unused", "stop", true),
         ] {
             let directory = tempdir().expect("workspace");
@@ -2709,6 +2939,16 @@ mod tests {
             )
             .expect("state");
             let (payload, options) = story_request("medium");
+            let mut identity = provider_identity();
+            if initial.is_empty() {
+                identity.capabilities.max_output_tokens = 8_192;
+            }
+            let initial_budget =
+                STORY_OUTPUT_TOKEN_BUDGET.min(identity.capabilities.max_output_tokens);
+            let recovery_budget =
+                STORY_OUTPUT_RECOVERY_TOKEN_BUDGET.min(identity.capabilities.max_output_tokens);
+            let reported_initial_budget = initial_reason.is_empty().then_some(50_u64);
+            let reported_recovery_budget = recovered_reason.is_empty().then_some(60_u64);
             let (sender, _receiver) = mpsc::channel(32);
             let mut events = Vec::new();
             let mut calls = 0;
@@ -2719,7 +2959,7 @@ mod tests {
                 &workspace,
                 "trace",
                 "session",
-                &provider_identity(),
+                &identity,
                 &crate::execution::ExecutionCancellation::default(),
                 &sender,
                 &mut events,
@@ -2730,21 +2970,21 @@ mod tests {
                     assert!(!system.contains("3000"));
                     let budget = request["maxOutputTokens"].as_u64().expect("output budget");
                     if calls == 1 {
-                        assert_eq!(budget, STORY_OUTPUT_TOKEN_BUDGET);
+                        assert_eq!(budget, initial_budget);
                         std::future::ready(Ok(json!({
                             "content": initial,
                             "providerMode": "replay",
-                            "metadata": {"finishReason": initial_reason},
+                            "metadata": {"finishReason": initial_reason, "maxOutputTokens": reported_initial_budget},
                             "usage": {"input_tokens": 111, "output_tokens": if initial_reason == "length" { budget } else { 50 }},
                         })))
                     } else {
                         assert_eq!(calls, 2);
-                        assert_eq!(budget, STORY_OUTPUT_RECOVERY_TOKEN_BUDGET);
+                        assert_eq!(budget, recovery_budget);
                         assert_eq!(request["messages"].as_array().expect("messages").len(), 2);
                         std::future::ready(Ok(json!({
                             "content": recovered,
                             "providerMode": "replay",
-                            "metadata": {"finishReason": recovered_reason},
+                            "metadata": {"finishReason": recovered_reason, "maxOutputTokens": reported_recovery_budget},
                             "usage": {"input_tokens": 222, "output_tokens": if recovered_reason == "length" { budget } else { 60 }},
                         })))
                     }
@@ -2753,7 +2993,7 @@ mod tests {
             .await
             .expect("generation");
 
-            let expected_calls = if initial_reason == "length" || initial.is_empty() {
+            let expected_calls = if initial_reason != "stop" || initial.is_empty() {
                 2
             } else {
                 1
@@ -2775,6 +3015,28 @@ mod tests {
                 .clone();
             assert_eq!(validation["providerCalls"], expected_calls);
             assert_eq!(validation["outputRecovery"], expected_calls == 2);
+            assert_eq!(
+                validation["initialMaxOutputTokens"],
+                reported_initial_budget.unwrap_or(initial_budget)
+            );
+            if expected_calls == 2 {
+                let phase = events
+                    .iter()
+                    .find(|(_, value)| value["phase"] == "story_output_recovery")
+                    .expect("recovery phase");
+                assert_eq!(phase.1["requestedMaxOutputTokens"], recovery_budget);
+                let attempt = events
+                    .iter()
+                    .find(|(name, value)| {
+                        name == "StoryProviderAttempt"
+                            && value["purpose"] == "story_output_recovery"
+                    })
+                    .expect("recovery result");
+                assert_eq!(
+                    attempt.1["maxOutputTokens"],
+                    reported_recovery_budget.unwrap_or(recovery_budget)
+                );
+            }
             assert_eq!(validation["writeToolApplied"], should_write);
             assert!(validation.get("lengthRevisionCalls").is_none());
             let accounting = events

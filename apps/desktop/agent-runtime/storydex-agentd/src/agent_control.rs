@@ -1203,14 +1203,14 @@ pub(crate) async fn update_config(
             );
         }
     };
-    if let Err(error) = document.validate() {
+    let path = state.coomi_home().join("config").join("providers.json");
+    if let Err(error) = document.validate_for_save(&path) {
         return failed(
             StatusCode::BAD_REQUEST,
             "coomi_config_invalid",
             error.to_string(),
         );
     }
-    let path = state.coomi_home().join("config").join("providers.json");
     let bytes = match serde_json::to_vec_pretty(&value) {
         Ok(mut bytes) => {
             bytes.push(b'\n');
@@ -2723,6 +2723,47 @@ mod tests {
     use axum::body::to_bytes;
     use coomi_engine::{ChatMessage, Session};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn update_config_preserves_unchanged_legacy_limits() {
+        let root = tempdir().expect("temp root");
+        let home = root.path().join("home");
+        let config = home.join("config");
+        fs::create_dir_all(&config).expect("config");
+        let path = config.join("providers.json");
+        let mut settings = json!({
+            "active": "old",
+            "providers": {
+                "old": {"model": "old", "base_url": "https://example.test", "context_window": 0, "max_output_tokens": 0},
+                "other": {"model": "other", "base_url": "https://example.test"}
+            }
+        });
+        fs::write(&path, settings.to_string()).expect("existing settings");
+        let state = AppState::with_paths("token", home, root.path().join("bridge"), None, None)
+            .expect("state");
+        settings["active"] = json!("other");
+        settings["providers"]["other"]["api_key"] = json!("test-value");
+        let response = update_config(
+            State(state.clone()),
+            Json(ConfigUpdate {
+                content: settings.to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = fs::read(&path).expect("saved");
+        assert!(serde_json::from_slice::<Value>(&saved).expect("settings") == settings);
+        settings["providers"]["other"]["max_output_tokens"] = json!(0);
+        let response = update_config(
+            State(state),
+            Json(ConfigUpdate {
+                content: settings.to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(fs::read(&path).expect("preserved") == saved);
+    }
 
     #[test]
     fn non_streaming_sse_aggregation_enforces_terminal_and_done_order() {

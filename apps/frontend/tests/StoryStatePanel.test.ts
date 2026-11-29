@@ -15,11 +15,13 @@ vi.mock("axios", () => ({ default: { create: () => transport, isAxiosError: (err
 
 import StoryStatePanel from "@/components/StoryStatePanel.vue";
 import { useAgentStore } from "@/stores/agent";
+import { useStoryStore } from "@/stores/story";
 import { useUiStore } from "@/stores/ui";
 import { useWorkspaceStore } from "@/stores/workspace";
 
-function mountPanel(props: Record<string, unknown> = {}) {
+function mountPanel(props: Record<string, unknown> = {}, workspaceRoot?: string) {
   const pinia = createPinia(); setActivePinia(pinia);
+  if (workspaceRoot) useWorkspaceStore().$patch({ currentProject: { workspaceRoot } });
   return shallowMount(StoryStatePanel, { props: { relationshipOnly: false, initialTab: "changes", ...props }, global: { plugins: [pinia] } });
 }
 
@@ -33,23 +35,74 @@ afterEach(() => {
 });
 
 describe("StoryStatePanel deterministic graph and inspector behavior", () => {
-  it("syncs on opening the wiki and replays a finished writing turn during that initial request", async () => {
+  it("reads the persisted snapshot for a completed chapter sync during the initial request", async () => {
     vi.useFakeTimers();
     let finishOpening!: (result: ReturnType<typeof envelope>) => void;
     transport.post.mockImplementationOnce(() => new Promise((resolve) => { finishOpening = resolve; }));
-    const wrapper = mountPanel({ relationshipOnly: true });
+    const wrapper = mountPanel({ relationshipOnly: true }, "E:/novels/Book");
     const agent = useAgentStore();
-    expect(transport.post.mock.calls.filter(([url]) => url === "/story/wiki/sync")).toHaveLength(1);
-    agent.isRunning = true;
-    await nextTick();
-    agent.isRunning = false;
-    await nextTick();
+    expect(transport.post).toHaveBeenCalledWith("/story/wiki/sync", { workspaceRoot: "E:/novels/Book" });
+    agent.applyStreamPacket("chapter", { _type: "ContinuationStarted" });
+    agent.applyStreamPacket("chapter", { _type: "TurnPhase", phase: "story_knowledge_sync", status: "success", workspaceRoot: "e:\\novels\\book" });
     await vi.advanceTimersByTimeAsync(3000);
     expect(transport.post.mock.calls).toHaveLength(1);
     finishOpening(envelope({}));
     await flushPromises();
+    expect(transport.post.mock.calls).toHaveLength(1);
+    const snapshotRequests = transport.get.mock.calls.filter(([, config]) => config?.params?.snapshotOnly);
+    expect(snapshotRequests.map(([url]) => url)).toEqual(["/story/wiki", "/story/wiki/graph", "/story/wiki/relations/review"]);
+    for (const [, config] of snapshotRequests) {
+      expect(config.params).toMatchObject({ workspaceRoot: "E:/novels/Book", snapshotOnly: "true" });
+    }
+    wrapper.unmount();
+  });
+
+  it("keeps read-only, skipped and failed turns from scheduling wiki work and still syncs after an editor save", async () => {
+    vi.useFakeTimers();
+    const wrapper = mountPanel({ relationshipOnly: true }, "E:/novels/Book");
+    await flushPromises();
+    transport.get.mockClear();
+    transport.post.mockClear();
+    const agent = useAgentStore();
+    for (const [traceId, status] of [["read", ""], ["restricted", "skipped"], ["failed", "warning"]]) {
+      agent.isRunning = true;
+      agent.applyStreamPacket(traceId, { _type: "ContinuationStarted" });
+      if (status) agent.applyStreamPacket(traceId, { _type: "TurnPhase", phase: "story_knowledge_sync", status, workspaceRoot: "E:/novels/Book" });
+      await nextTick();
+      agent.isRunning = false;
+      useStoryStore().lastLoadedAt = traceId;
+      await nextTick();
+      await vi.advanceTimersByTimeAsync(3000);
+    }
+    expect(transport.get).not.toHaveBeenCalled();
+    expect(transport.post).not.toHaveBeenCalled();
+    useWorkspaceStore().lastSavedAt = "user-save";
+    await nextTick();
     await vi.advanceTimersByTimeAsync(3000);
-    expect(transport.post.mock.calls.filter(([url]) => url === "/story/wiki/sync")).toHaveLength(2);
+    expect(transport.post).toHaveBeenCalledExactlyOnceWith("/story/wiki/sync", { workspaceRoot: "E:/novels/Book" });
+    wrapper.unmount();
+  });
+
+  it("discards queued and late sync notifications from the previously open project", async () => {
+    vi.useFakeTimers();
+    const wrapper = mountPanel({ relationshipOnly: true }, "/novels/first");
+    await flushPromises();
+    transport.get.mockClear();
+    transport.post.mockClear();
+    const agent = useAgentStore();
+    const workspace = useWorkspaceStore();
+    const firstResult = { _type: "TurnPhase" as const, phase: "story_knowledge_sync", status: "success", workspaceRoot: "/novels/first" };
+    agent.applyStreamPacket("chapter", { _type: "ContinuationStarted" });
+    agent.applyStreamPacket("chapter", firstResult);
+    workspace.$patch({ currentProject: { workspaceRoot: "/novels/second" } });
+    agent.applyStreamPacket("chapter", firstResult);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(transport.get).not.toHaveBeenCalled();
+    expect(transport.post).not.toHaveBeenCalled();
+    workspace.lastSavedAt = "second-project-save";
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(transport.post).toHaveBeenCalledExactlyOnceWith("/story/wiki/sync", { workspaceRoot: "/novels/second" });
     wrapper.unmount();
   });
   it("preserves layout, dragging, zoom and selection when stable nodes receive new labels or evidence", async () => {

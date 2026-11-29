@@ -448,16 +448,18 @@
               <span class="llm-field__hint">用于摘要、命名等轻量任务，留空则复用标准模型。</span>
             </div>
 
-            <label class="llm-field">
-              <span class="llm-field__label">上下文窗口（tokens）</span>
+            <div class="llm-field">
+              <label for="coomi-context-window" class="llm-field__label">上下文窗口（tokens）</label>
               <select
+                id="coomi-context-window"
                 v-model="contextWindowPreset"
                 class="llm-input"
                 :disabled="loading || saving"
                 @change="handleContextWindowPresetChange"
               >
+                <option value="">使用默认值（256,000）</option>
                 <option value="128000">128K</option>
-                <option value="256000">256K（默认）</option>
+                <option value="256000">256K</option>
                 <option value="512000">512K</option>
                 <option value="custom">自定义</option>
               </select>
@@ -466,11 +468,24 @@
                 v-model="form.contextWindow"
                 class="llm-input coomi-context-custom-input"
                 :disabled="loading || saving"
+                aria-label="自定义上下文窗口（tokens）"
                 inputmode="numeric"
-                placeholder="输入 tokens 数量"
+                placeholder="输入模型支持的上下文长度"
                 @input="syncProviderFields"
               />
-              <span class="llm-field__hint">默认 256K；自定义值会直接写入当前 Provider。</span>
+            </div>
+            <label class="llm-field">
+              <span class="llm-field__label">最大输出（tokens）</span>
+              <input
+                id="coomi-max-output-tokens"
+                v-model="form.maxOutputTokens"
+                class="llm-input"
+                :disabled="loading || saving"
+                inputmode="numeric"
+                placeholder="留空使用默认值 8,192"
+                @input="syncProviderFields"
+              />
+              <span class="llm-field__hint">单次回复可输出的 token 数。两项设置均适用于此提供方的标准模型和快速模型。</span>
             </label>
           </div>
         </section>
@@ -565,6 +580,7 @@ interface ProviderForm {
   model: string;
   fastModel: string;
   contextWindow: string;
+  maxOutputTokens: string;
 }
 
 interface ProviderOption {
@@ -597,6 +613,7 @@ const errorMessage = ref("");
 const modelFetchMessage = ref("");
 const modelOptions = ref<string[]>([]);
 const configData = ref<Record<string, unknown>>(emptyConfig());
+const savedTokenLimits = new Map<string, { context: unknown; output: unknown }>();
 const selectedProviderId = ref("");
 const formProviderId = ref("");
 const dirty = ref(false);
@@ -610,7 +627,7 @@ const modelOptionHighlightedIndex = ref(-1);
 const modelFilterText = ref("");
 const showApiKey = ref(false);
 const form = reactive<ProviderForm>(emptyForm());
-const contextWindowPreset = ref("256000");
+const contextWindowPreset = ref("");
 
 const activeProviderId = computed(() => asString(configData.value.active) || "");
 
@@ -702,7 +719,7 @@ async function loadConfig(): Promise<void> {
     const result = await fetchAgentCoomiConfig();
     configPath.value = result.data.configPath || configPath.value;
     updatedAt.value = result.data.updatedAt || "";
-    configData.value = normalizeConfig(result.data.content);
+    loadSavedConfig(result.data.content);
     selectInitialProvider();
     dirty.value = false;
   } catch (error: unknown) {
@@ -728,7 +745,7 @@ async function saveConfig(options: { apply?: boolean } = {}): Promise<void> {
     const result = await updateAgentCoomiConfig({ content });
     configPath.value = result.data.configPath || configPath.value;
     updatedAt.value = result.data.updatedAt || "";
-    configData.value = normalizeConfig(result.data.content || content);
+    loadSavedConfig(result.data.content || content);
     const providers = getProviders();
     selectedProviderId.value =
       (savedProviderId && Object.prototype.hasOwnProperty.call(providers, savedProviderId) && savedProviderId) ||
@@ -1163,7 +1180,7 @@ function commitFormToConfig(): boolean {
     return false;
   }
 
-  const providers = getProviders();
+  const providers = { ...getProviders() };
   const previousId = formProviderId.value || selectedProviderId.value;
   if (nextId !== previousId && Object.prototype.hasOwnProperty.call(providers, nextId)) {
     errorMessage.value = `Provider ID "${nextId}" 已存在。`;
@@ -1175,6 +1192,18 @@ function commitFormToConfig(): boolean {
     delete providers[previousId];
   }
   providers[nextId] = provider;
+  for (const [id, value] of Object.entries(providers)) {
+    const candidate = asRecord(value) || {};
+    const saved = savedTokenLimits.get(id);
+    if (saved && saved.context === candidate.context_window && saved.output === candidate.max_output_tokens) {
+      continue;
+    }
+    const limitError = tokenLimitError(candidate);
+    if (limitError) {
+      errorMessage.value = `提供方 ${id}：${limitError}`;
+      return false;
+    }
+  }
   configData.value.providers = providers;
   if (!activeProviderId.value || activeProviderId.value === previousId) {
     configData.value.active = nextId;
@@ -1214,13 +1243,37 @@ function buildProviderRecord(previous: Record<string, unknown>): Record<string, 
   } else {
     delete next.fast_model;
   }
-  const contextWindow = Number.parseInt(form.contextWindow.trim(), 10);
-  if (Number.isFinite(contextWindow) && contextWindow > 0) {
-    next.context_window = contextWindow;
-  } else {
-    delete next.context_window;
-  }
+  setTokenLimit(next, "context_window", form.contextWindow);
+  setTokenLimit(next, "max_output_tokens", form.maxOutputTokens);
   return next;
+}
+
+function setTokenLimit(provider: Record<string, unknown>, key: string, input: string): void {
+  const value = input.trim();
+  if (!value) {
+    delete provider[key];
+    return;
+  }
+  const count = Number(value);
+  provider[key] = /^\d+$/.test(value) && Number.isSafeInteger(count) ? count : value;
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function tokenLimitError(provider: Record<string, unknown>): string {
+  const context = provider.context_window;
+  const output = provider.max_output_tokens;
+  if (context != null && !isTokenCount(context)) {
+    return "上下文窗口必须是正整数。";
+  }
+  if (output != null && !isTokenCount(output)) {
+    return "最大输出必须是正整数。";
+  }
+  return context != null && output != null && output >= context
+    ? "最大输出必须小于上下文窗口。"
+    : "";
 }
 
 function selectInitialProvider(): void {
@@ -1253,12 +1306,12 @@ function loadForm(providerId: string): void {
     baseUrl: asString(provider.base_url) || "",
     model: asString(provider.model) || "",
     fastModel: asString(provider.fast_model) || "",
-    contextWindow: provider.context_window ? String(provider.context_window) : ""
+    contextWindow: String(provider.context_window ?? ""),
+    maxOutputTokens: String(provider.max_output_tokens ?? "")
   });
-  const configuredWindow = Number.parseInt(form.contextWindow, 10);
-  contextWindowPreset.value = [128000, 256000, 512000].includes(configuredWindow)
-    ? String(configuredWindow)
-    : configuredWindow > 0 ? "custom" : "256000";
+  contextWindowPreset.value = ["", "128000", "256000", "512000"].includes(form.contextWindow)
+    ? form.contextWindow
+    : "custom";
 }
 
 function handleContextWindowPresetChange(): void {
@@ -1276,6 +1329,17 @@ function getProviders(): Record<string, unknown> {
   const next: Record<string, unknown> = {};
   configData.value.providers = next;
   return next;
+}
+
+function loadSavedConfig(content: string): void {
+  configData.value = normalizeConfig(content);
+  savedTokenLimits.clear();
+  for (const [id, value] of Object.entries(getProviders())) {
+    const provider = asRecord(value);
+    if (provider) {
+      savedTokenLimits.set(id, { context: provider.context_window, output: provider.max_output_tokens });
+    }
+  }
 }
 
 function normalizeConfig(content: string): Record<string, unknown> {
@@ -1321,7 +1385,8 @@ function emptyForm(): ProviderForm {
     baseUrl: "",
     model: "",
     fastModel: "",
-    contextWindow: ""
+    contextWindow: "",
+    maxOutputTokens: ""
   };
 }
 

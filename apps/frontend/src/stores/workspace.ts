@@ -3141,7 +3141,7 @@ function normalizeFilesystemPath(value: string): string {
   return String(value || "").trim().replace(/\\/g, "/").replace(/\/+$/g, "");
 }
 
-function workspaceRootsMatch(left: string, right: string): boolean {
+export function workspaceRootsMatch(left: string, right: string): boolean {
   const normalizedLeft = normalizeFilesystemPath(left);
   const normalizedRight = normalizeFilesystemPath(right);
   if (!normalizedLeft || !normalizedRight) {

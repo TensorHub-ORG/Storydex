@@ -3006,6 +3006,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wiki_snapshot_only_routes_read_saved_data_without_building_a_projection() {
+        let root = tempdir().expect("root");
+        let (state, workspace) = followup_test_state(root.path());
+        let encoded = encode_query_value(&workspace);
+        let cases = [
+            ("", "/data/knowledgeRevision", json!(7)),
+            ("/graph", "/data/knowledgeRevision", json!(7)),
+            ("/relations/review", "/data/relations/0/id", json!("r1")),
+        ];
+        for (suffix, _, _) in &cases {
+            let uri =
+                format!("/api/v1/story/wiki{suffix}?workspaceRoot={encoded}&snapshotOnly=true");
+            let response = router(state.clone())
+                .oneshot(protected_get_request(&uri))
+                .await
+                .expect("cold snapshot response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                response_json(response).await["error"]["code"],
+                "wiki_projection_missing"
+            );
+        }
+        assert!(!workspace.join(".storydex").exists());
+        let wiki = workspace.join(".storydex/wiki");
+        std::fs::create_dir_all(&wiki).expect("wiki");
+        let graph = json!({
+            "knowledgeRevision": 7, "entries": [], "graph": {"nodes": [], "edges": []},
+            "relations": [{"id": "r1", "reviewStatus": "review_required"}]
+        });
+        std::fs::write(wiki.join("knowledge_graph.json"), graph.to_string()).expect("snapshot");
+        for (suffix, pointer, expected) in cases {
+            let uri =
+                format!("/api/v1/story/wiki{suffix}?workspaceRoot={encoded}&snapshotOnly=true");
+            let response = router(state.clone())
+                .oneshot(protected_get_request(&uri))
+                .await
+                .expect("warm snapshot response");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response_json(response).await.pointer(pointer),
+                Some(&expected)
+            );
+        }
+        assert!(!workspace.join(".storydex/.agent").exists());
+        assert!(!workspace.join(".storydex/knowledge").exists());
+    }
+
+    #[tokio::test]
     async fn rust_wiki_graph_paginates_without_rewriting_the_warm_projection() {
         let root = tempdir().expect("root");
         let (state, workspace) = followup_test_state(root.path());

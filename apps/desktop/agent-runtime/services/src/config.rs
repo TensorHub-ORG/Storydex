@@ -296,7 +296,7 @@ const fn default_true() -> bool {
 impl ProviderRegistry {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = ProviderDocument::load(path)?;
-        raw.validate()?;
+        raw.validate_providers()?;
         let mut providers = BTreeMap::new();
         for (id, provider) in raw.providers {
             if provider.model.trim().is_empty() {
@@ -314,6 +314,15 @@ impl ProviderRegistry {
             } else {
                 provider.display
             };
+            let context_window = provider
+                .context_window
+                .filter(|value| *value > 0)
+                .unwrap_or(256_000);
+            let max_output_tokens = provider
+                .max_output_tokens
+                .filter(|value| *value > 0)
+                .unwrap_or(8_192)
+                .min(context_window);
             providers.insert(
                 id.clone(),
                 ProviderConfig {
@@ -325,7 +334,7 @@ impl ProviderRegistry {
                     model: provider.model,
                     fast_model: provider.fast_model.filter(|value| !value.trim().is_empty()),
                     capabilities: coomi_engine::ModelCapabilities {
-                        context_window: provider.context_window.unwrap_or(256_000),
+                        context_window,
                         effective_context_window_percent: provider
                             .effective_context_window_percent
                             .unwrap_or(95)
@@ -333,7 +342,7 @@ impl ProviderRegistry {
                         auto_compact_token_limit: provider.auto_compact_token_limit,
                         auto_compact_scope: provider.auto_compact_scope,
                         comp_hash: provider.comp_hash,
-                        max_output_tokens: provider.max_output_tokens.unwrap_or(8_192),
+                        max_output_tokens,
                         supports_remote_compaction: provider
                             .supports_remote_compaction
                             .unwrap_or(kind == ProviderKind::OpenAiResponses),
@@ -497,7 +506,7 @@ impl ProviderDocument {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
+        self.validate_for_save(path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -506,6 +515,40 @@ impl ProviderDocument {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_against(None)
+    }
+
+    pub fn validate_for_save(&self, path: &Path) -> Result<()> {
+        let previous = Self::load(path).ok();
+        self.validate_against(previous.as_ref())
+    }
+
+    fn validate_against(&self, previous: Option<&Self>) -> Result<()> {
+        self.validate_providers()?;
+        for (id, provider) in &self.providers {
+            if previous
+                .and_then(|document| document.providers.get(id))
+                .is_some_and(|saved| {
+                    saved.context_window == provider.context_window
+                        && saved.max_output_tokens == provider.max_output_tokens
+                })
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                provider.context_window != Some(0) && provider.max_output_tokens != Some(0),
+                "提供方 {id} 的上下文窗口和最大输出必须是正整数"
+            );
+            if let (Some(window), Some(output)) =
+                (provider.context_window, provider.max_output_tokens)
+            {
+                anyhow::ensure!(output < window, "提供方 {id} 的最大输出必须小于上下文窗口");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_providers(&self) -> Result<()> {
         anyhow::ensure!(
             !self.providers.is_empty(),
             "at least one provider is required"
@@ -604,6 +647,90 @@ impl Default for ProviderSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_optional_provider_token_limits() {
+        let mut document: ProviderDocument = serde_json::from_str(
+            r#"{"providers":{"main":{"model":"story","base_url":"https://example.test"}}}"#,
+        )
+        .expect("provider document");
+        for (context, output, valid) in [
+            (None, None, true),
+            (Some(4_096), None, true),
+            (None, Some(2_048), true),
+            (Some(4_096), Some(2_048), true),
+            (Some(0), None, false),
+            (None, Some(0), false),
+            (Some(4_096), Some(4_096), false),
+            (Some(4_096), Some(8_192), false),
+        ] {
+            let profile = document.providers.get_mut("main").expect("profile");
+            profile.context_window = context;
+            profile.max_output_tokens = output;
+            assert_eq!(
+                document.validate().is_ok(),
+                valid,
+                "{context:?} / {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_provider_limits_remain_loadable_without_rewriting_settings() {
+        let directory = tempfile::tempdir().expect("config directory");
+        let path = directory.path().join("providers.json");
+        let original = r#"{"active":"main","providers":{"main":{"model":"story","base_url":"https://example.test","context_window":4096,"max_output_tokens":8192},"older":{"model":"older","base_url":"https://example.test","context_window":0,"max_output_tokens":0}}}"#;
+        fs::write(&path, original).expect("legacy provider settings");
+        let registry = ProviderRegistry::load(&path).expect("legacy provider registry");
+        let main = registry
+            .resolve(None)
+            .expect("active provider")
+            .capabilities;
+        assert_eq!(
+            (main.context_window, main.max_output_tokens),
+            (4_096, 4_096)
+        );
+        let older = registry
+            .resolve(Some("older"))
+            .expect("older provider")
+            .capabilities;
+        assert_eq!(
+            (older.context_window, older.max_output_tokens),
+            (256_000, 8_192)
+        );
+        assert_eq!(fs::read_to_string(path).expect("unchanged file"), original);
+    }
+
+    #[test]
+    fn saving_provider_limits_preserves_only_existing_unchanged_pairs() {
+        let directory = tempfile::tempdir().expect("config directory");
+        let path = directory.path().join("providers.json");
+        fs::write(
+            &path,
+            r#"{"active":"main","providers":{"main":{"model":"story","base_url":"https://example.test","context_window":4096,"max_output_tokens":8192},"older":{"model":"older","base_url":"https://example.test","context_window":0,"max_output_tokens":0}}}"#,
+        )
+        .expect("legacy document");
+        let mut document = ProviderDocument::load(&path).expect("document");
+        document.active = "older".into();
+        document.save(&path).expect("change active provider");
+        let original = fs::read(&path).expect("saved document");
+        document
+            .providers
+            .get_mut("main")
+            .expect("main")
+            .max_output_tokens = Some(4096);
+        assert!(document.save(&path).is_err());
+        assert!(fs::read(&path).expect("preserved document") == original);
+        document
+            .providers
+            .get_mut("main")
+            .expect("main")
+            .max_output_tokens = Some(2048);
+        document.save(&path).expect("repair limits");
+        let legacy = document.providers["older"].clone();
+        document.providers.insert("new".into(), legacy);
+        assert!(document.save(&path).is_err());
+    }
 
     #[test]
     fn choices_only_include_models_declared_by_providers() {

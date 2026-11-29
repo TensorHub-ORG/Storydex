@@ -30,6 +30,8 @@ use knowledge_identity::SourceIdentities;
 const WIKI_ROOT: &str = ".storydex/wiki";
 const WIKI_CATEGORY_SCHEMA_VERSION: &str = "story-wiki-rust-v5";
 const SOURCE_IDENTITIES_PATH: &str = ".storydex/knowledge/source-identities.json";
+const RELATION_REVIEWS_PATH: &str = ".storydex/knowledge/relation-reviews.json";
+const WIKI_TEMP_DIRECTORY: &str = ".agent/temp/wiki-atomic";
 const INTERNAL_PATH_PREFIXES: [&str; 2] = [".storydex/.agent/", ".storydex/.cache/"];
 const DEFAULT_BRANCH: &str = "develop";
 const DIFF_MAX_LINES: usize = 2_000;
@@ -356,6 +358,44 @@ pub struct StorydexKnowledge {
 }
 
 impl StorydexKnowledge {
+    pub fn sync_write_targets(&self) -> Result<Vec<PathBuf>> {
+        let wiki = Path::new(WIKI_ROOT);
+        let targets = [
+            wiki.join("knowledge_graph.json"),
+            wiki.join("WIKI.md"),
+            wiki.join("index.json"),
+            wiki.join("projection_status.json"),
+            wiki.join("source_snapshot.json"),
+            wiki.join("change_set.json"),
+            PathBuf::from(SOURCE_IDENTITIES_PATH),
+            PathBuf::from(RELATION_REVIEWS_PATH),
+            PathBuf::from(crate::ProjectWriteLock::RELATIVE_PATH),
+            Path::new(".storydex").join(WIKI_TEMP_DIRECTORY),
+        ];
+        targets
+            .iter()
+            .map(|relative| {
+                let mut path = self.project_root.clone();
+                for component in relative.components() {
+                    path.push(component);
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) => {
+                            ensure!(
+                                !metadata.file_type().is_symlink(),
+                                "知识图谱写入路径不能包含符号链接：{}",
+                                path.display()
+                            );
+                            path = resolve_bounded_path(&self.project_root, &path)?;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(path)
+            })
+            .collect()
+    }
+
     pub fn new(project_root: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             project_root: canonical_existing_dir(project_root.as_ref())?,
@@ -483,9 +523,7 @@ impl StorydexKnowledge {
                 "relation predicate is empty"
             );
         }
-        let path = self
-            .project_root
-            .join(".storydex/knowledge/relation-reviews.json");
+        let path = self.project_root.join(RELATION_REVIEWS_PATH);
         let mut ledger = read_json_if_present(&path)?.unwrap_or_else(|| json!({}));
         ensure!(
             ledger.is_object(),
@@ -716,12 +754,8 @@ impl StorydexKnowledge {
         let input =
             read_json_if_present(&self.project_root.join(".storydex/knowledge/relations.json"))?
                 .unwrap_or_else(|| json!({"relations": []}));
-        let mut ledger = read_json_if_present(
-            &self
-                .project_root
-                .join(".storydex/knowledge/relation-reviews.json"),
-        )?
-        .unwrap_or_else(|| json!({}));
+        let mut ledger = read_json_if_present(&self.project_root.join(RELATION_REVIEWS_PATH))?
+            .unwrap_or_else(|| json!({}));
         let mut migrated_reviews = false;
         let candidates = input["relations"]
             .as_array()
@@ -918,8 +952,7 @@ impl StorydexKnowledge {
         payload["graphPolicy"]["relationSource"] = json!(".storydex/knowledge/relations.json");
         Ok(if migrated_reviews {
             vec![(
-                self.project_root
-                    .join(".storydex/knowledge/relation-reviews.json"),
+                self.project_root.join(RELATION_REVIEWS_PATH),
                 pretty_json_bytes(&ledger)?,
             )]
         } else {
@@ -3807,7 +3840,7 @@ fn temporary_path_with_suffix(path: &Path, suffix: &str) -> Result<PathBuf> {
         .find(|candidate| {
             candidate.file_name().and_then(|value| value.to_str()) == Some(".storydex")
         })
-        .map(|storydex| storydex.join(".agent").join("temp").join("wiki-atomic"))
+        .map(|storydex| storydex.join(WIKI_TEMP_DIRECTORY))
         .or_else(|| path.parent().map(Path::to_path_buf))
         .context("target path has no parent")?;
     fs::create_dir_all(&parent)?;

@@ -8,15 +8,17 @@ use std::path::Path;
 pub struct ProjectWriteLock(File);
 
 impl ProjectWriteLock {
+    pub(crate) const RELATIVE_PATH: &'static str = ".storydex/.agent/locks/project-write.lock";
+
     pub fn acquire(root: &Path) -> Result<Self> {
-        let directory = root.join(".storydex/.agent/locks");
-        fs::create_dir_all(&directory)?;
+        let path = root.join(Self::RELATIVE_PATH);
+        fs::create_dir_all(path.parent().context("project lock directory missing")?)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("project-write.lock"))?;
+            .open(path)?;
         file.try_lock_exclusive()
             .context("项目正在写入，请保留草稿并稍后重试")?;
         Ok(Self(file))

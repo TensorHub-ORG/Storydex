@@ -26,9 +26,20 @@ pub(crate) struct WorkspaceQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct WikiReadQuery {
+    #[serde(default)]
+    workspace_root: String,
+    #[serde(default)]
+    snapshot_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct RelationReviewQuery {
     #[serde(default)]
     workspace_root: String,
+    #[serde(default)]
+    snapshot_only: bool,
     #[serde(default)]
     status: String,
     #[serde(default)]
@@ -46,7 +57,12 @@ pub(crate) async fn wiki_relation_review(
         Ok(path) => path,
         Err(response) => return response,
     };
-    match StorydexKnowledge::new(&workspace).and_then(|service| service.sync(false)) {
+    let projection = if query.snapshot_only {
+        read_wiki_projection(&workspace, None)
+    } else {
+        sync_wiki_projection(&workspace, false, "wiki_relation_review_failed")
+    };
+    match projection {
         Ok(payload) => {
             let items: Vec<Value> = payload["relations"]
                 .as_array()
@@ -62,11 +78,7 @@ pub(crate) async fn wiki_relation_review(
                 "total": total, "offset": query.offset, "limit": limit, "hasMore": end < total,
                 "nextOffset": if end < total { Some(end) } else { None }}), started, "wiki_relation_review").into_response()
         }
-        Err(error) => error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "wiki_relation_review_failed",
-            &error.to_string(),
-        ),
+        Err(response) => response,
     }
 }
 
@@ -220,6 +232,8 @@ pub(crate) struct ProjectionWriteRequest {
 pub(crate) struct WikiGraphQuery {
     #[serde(default)]
     pub workspace_root: String,
+    #[serde(default)]
+    pub snapshot_only: bool,
     #[serde(default)]
     pub q: String,
     #[serde(default)]
@@ -605,7 +619,7 @@ pub(crate) async fn git_restore(
 
 pub(crate) async fn wiki_read(
     State(state): State<AppState>,
-    Query(query): Query<WorkspaceQuery>,
+    Query(query): Query<WikiReadQuery>,
 ) -> Response {
     let started = Instant::now();
     let workspace = match resolve_workspace(&state, &query.workspace_root) {
@@ -623,27 +637,12 @@ pub(crate) async fn wiki_read(
         }
     };
     let wiki_root = writer.wiki_root();
-    let payload = match read_json(&wiki_root.join("knowledge_graph.json")) {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            match StorydexKnowledge::new(&workspace).and_then(|service| service.sync(false)) {
-                Ok(value) => value,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "wiki_projection_build_failed",
-                        &error.to_string(),
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "wiki_projection_invalid",
-                &error.to_string(),
-            );
-        }
+    let payload = match read_wiki_projection(
+        &workspace,
+        (!query.snapshot_only).then_some("wiki_projection_build_failed"),
+    ) {
+        Ok(payload) => payload,
+        Err(response) => return response,
     };
     let index = read_json(&wiki_root.join("index.json")).ok().flatten();
     let status = writer.read_status().ok().flatten();
@@ -687,7 +686,7 @@ async fn wiki_sync_inner(state: AppState, request: WorkspaceQuery, force: bool) 
         Ok(path) => path,
         Err(response) => return response,
     };
-    match StorydexKnowledge::new(&workspace).and_then(|service| service.sync(force)) {
+    match sync_wiki_projection(&workspace, force, "wiki_sync_failed") {
         Ok(payload) => success(
             payload,
             started,
@@ -698,11 +697,47 @@ async fn wiki_sync_inner(state: AppState, request: WorkspaceQuery, force: bool) 
             },
         )
         .into_response(),
-        Err(error) => error_response(
+        Err(response) => response,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn sync_wiki_projection(
+    workspace: &Path,
+    force: bool,
+    error_code: &str,
+) -> Result<Value, Response> {
+    StorydexKnowledge::new(workspace)
+        .and_then(|service| service.sync(force))
+        .map_err(|error| {
+            error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_code,
+                &error.to_string(),
+            )
+        })
+}
+
+#[allow(clippy::result_large_err)]
+fn read_wiki_projection(
+    workspace: &Path,
+    build_if_missing: Option<&str>,
+) -> Result<Value, Response> {
+    match read_json(&workspace.join(".storydex/wiki/knowledge_graph.json")) {
+        Ok(Some(payload)) => Ok(payload),
+        Ok(None) => match build_if_missing {
+            Some(error_code) => sync_wiki_projection(workspace, false, error_code),
+            None => Err(error_response(
+                StatusCode::NOT_FOUND,
+                "wiki_projection_missing",
+                "当前项目还没有已保存的知识图谱，可直接查阅章节和角色资料。",
+            )),
+        },
+        Err(error) => Err(error_response(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "wiki_sync_failed",
+            "wiki_projection_invalid",
             &error.to_string(),
-        ),
+        )),
     }
 }
 
@@ -725,27 +760,12 @@ pub(crate) async fn wiki_graph(
             );
         }
     };
-    let mut payload = match read_json(&writer.wiki_root().join("knowledge_graph.json")) {
-        Ok(Some(value)) => value,
-        Ok(None) => {
-            match StorydexKnowledge::new(&workspace).and_then(|service| service.sync(false)) {
-                Ok(value) => value,
-                Err(error) => {
-                    return error_response(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "wiki_graph_build_failed",
-                        &error.to_string(),
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "wiki_projection_invalid",
-                &error.to_string(),
-            );
-        }
+    let mut payload = match read_wiki_projection(
+        &workspace,
+        (!query.snapshot_only).then_some("wiki_graph_build_failed"),
+    ) {
+        Ok(payload) => payload,
+        Err(response) => return response,
     };
     let status = match writer.read_status() {
         Ok(value) => value,

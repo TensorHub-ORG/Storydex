@@ -466,7 +466,7 @@
               <section v-if="wikiReviewOpen" class="ssp-wiki-review-queue">
                 <div class="ssp-wiki-inspector-heading">
                   <span>关系待确认 · {{ wikiReviewTotal }}</span>
-                  <button type="button" class="ssp-wiki-review-refresh" @click="loadWikiReviewQueue">刷新</button>
+                  <button type="button" class="ssp-wiki-review-refresh" @click="loadWikiReviewQueue()">刷新</button>
                 </div>
                 <div v-if="wikiReviewLoading" class="ssp-wiki-review-empty">正在读取审核队列…</div>
                 <div v-else-if="wikiReviewError" class="ssp-wiki-review-error">{{ wikiReviewError }}</div>
@@ -824,7 +824,7 @@ import { apiClient, describeTransportError, unwrapEnvelope } from "@/api/client"
 import { useStoryStore } from "@/stores/story";
 import { useAgentStore } from "@/stores/agent";
 import { useUiStore } from "@/stores/ui";
-import { useWorkspaceStore } from "@/stores/workspace";
+import { useWorkspaceStore, workspaceRootsMatch } from "@/stores/workspace";
 import type { ApiEnvelope } from "@/types/api";
 import {
   buildWikiEdgeGeometry,
@@ -854,6 +854,7 @@ const props = withDefaults(defineProps<{
 
 const storyStore = useStoryStore();
 const workspaceStore = useWorkspaceStore();
+const wikiWorkspaceRoot = computed(() => workspaceStore.currentProject?.workspaceRoot || workspaceStore.health?.workspaceRoot || "");
 const agentStore = useAgentStore();
 const uiStore = useUiStore();
 
@@ -2545,7 +2546,7 @@ function mergeWikiGraphPage(
 
 async function loadWikiGraph(
   params: WikiGraphQueryParams = currentWikiGraphQueryParams(),
-  options: { append?: boolean; fit?: boolean } = {},
+  options: { append?: boolean; fit?: boolean; snapshotOnly?: boolean } = {},
 ): Promise<void> {
   const append = Boolean(options.append);
   const requestSeq = ++wikiGraphLoadSeq;
@@ -2556,6 +2557,8 @@ async function loadWikiGraph(
     offset: Math.max(0, Number(params.offset ?? 0)),
     includeReview: params.includeReview === false ? "false" : "true",
   };
+  if (wikiWorkspaceRoot.value) queryParams.workspaceRoot = wikiWorkspaceRoot.value;
+  if (options.snapshotOnly) queryParams.snapshotOnly = "true";
   if (params.nodeId) {
     queryParams.nodeId = params.nodeId;
   } else if (params.entryId) {
@@ -2618,7 +2621,7 @@ async function loadMoreWikiGraph(): Promise<void> {
   );
 }
 
-async function loadWikiReviewQueue(): Promise<void> {
+async function loadWikiReviewQueue(snapshotOnly = false): Promise<void> {
   wikiReviewLoading.value = true;
   wikiReviewError.value = "";
   try {
@@ -2630,7 +2633,11 @@ async function loadWikiReviewQueue(): Promise<void> {
       hasMore: boolean;
       nextOffset?: number | null;
     }>>("/story/wiki/relations/review", {
-      params: { status: "review_required", offset: 0, limit: 500 },
+      params: {
+        status: "review_required", offset: 0, limit: 500,
+        ...(wikiWorkspaceRoot.value ? { workspaceRoot: wikiWorkspaceRoot.value } : {}),
+        ...(snapshotOnly ? { snapshotOnly: "true" } : {}),
+      },
     });
     const data = unwrapEnvelope(response.data, "Story wiki relation review request failed.");
     const payload = data.data;
@@ -2729,8 +2736,10 @@ async function rejectWikiCandidate(candidate: WikiReviewCandidate): Promise<void
 async function loadWiki(): Promise<void> {
   wikiLoading.value = true;
   wikiErrorMessage.value = "";
+  const workspaceRoot = wikiWorkspaceRoot.value;
   try {
-    const response = await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/sync");
+    const response = await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/sync", workspaceRoot ? { workspaceRoot } : undefined);
+    if (wikiPanelDisposed || workspaceRoot !== wikiWorkspaceRoot.value) return;
     const data = unwrapEnvelope(response.data, "Story wiki request failed.");
     wikiData.value = data.data ?? null;
     ensureWikiSelection();
@@ -2749,8 +2758,10 @@ async function loadWiki(): Promise<void> {
 async function rebuildWiki(): Promise<void> {
   wikiRebuilding.value = true;
   wikiErrorMessage.value = "";
+  const workspaceRoot = wikiWorkspaceRoot.value;
   try {
-    const response = await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/rebuild");
+    const response = await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/rebuild", workspaceRoot ? { workspaceRoot } : undefined);
+    if (wikiPanelDisposed || workspaceRoot !== wikiWorkspaceRoot.value) return;
     const data = unwrapEnvelope(response.data, "Story wiki rebuild request failed.");
     wikiData.value = data.data ?? null;
     ensureWikiSelection();
@@ -2798,30 +2809,33 @@ function refreshPanel(): void {
 
 const wikiSyncing = ref(false);
 let wikiSyncTimer: ReturnType<typeof setTimeout> | null = null;
-let wikiSyncPending = false;
+type WikiRefreshMode = "sync" | "snapshot";
+let pendingWikiRefresh: { mode: WikiRefreshMode; workspaceRoot: string } | null = null;
+let wikiPanelDisposed = false;
 
-async function syncWiki(): Promise<void> {
-  if (wikiSyncing.value) {
-    wikiSyncPending = true;
-    return;
-  }
-  // 不打断手动 Agent 流程或重建。
-  if (wikiRebuilding.value || wikiLoading.value) {
-    wikiSyncPending = true;
+async function syncWiki(mode: WikiRefreshMode = "sync"): Promise<void> {
+  if (wikiPanelDisposed) return;
+  if (wikiSyncing.value || wikiRebuilding.value || wikiLoading.value) {
+    scheduleWikiSync(mode);
     return;
   }
   wikiSyncing.value = true;
+  const workspaceRoot = wikiWorkspaceRoot.value;
+  const snapshotOnly = mode === "snapshot";
   const previousSyncError = wikiSyncErrorMessage.value;
   wikiSyncErrorMessage.value = "";
   try {
-    const response = await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/sync");
+    const response = snapshotOnly
+      ? await apiClient.get<ApiEnvelope<StoryWikiData>>("/story/wiki", { params: { workspaceRoot, snapshotOnly: "true" } })
+      : await apiClient.post<ApiEnvelope<StoryWikiData>>("/story/wiki/sync", workspaceRoot ? { workspaceRoot } : undefined);
+    if (wikiPanelDisposed || workspaceRoot !== wikiWorkspaceRoot.value) return;
     const data = unwrapEnvelope(response.data, "Story wiki sync failed.");
     if (data.data) {
       wikiData.value = data.data;
       ensureWikiSelection();
       await Promise.all([
-        loadWikiGraph(currentWikiGraphQueryParams()),
-        loadWikiReviewQueue(),
+        loadWikiGraph(currentWikiGraphQueryParams(), { snapshotOnly }),
+        loadWikiReviewQueue(snapshotOnly),
       ]);
     }
     if (previousSyncError && wikiAgentStatus.value === previousSyncError) {
@@ -2829,6 +2843,11 @@ async function syncWiki(): Promise<void> {
       wikiAgentTone.value = "idle";
     }
   } catch (error: unknown) {
+    if (wikiPanelDisposed || workspaceRoot !== wikiWorkspaceRoot.value) return;
+    if (snapshotOnly) {
+      wikiErrorMessage.value = describeTransportError(error, "无法读取已同步的知识图谱。");
+      return;
+    }
     const reason = describeTransportError(error, "同步请求失败。");
     wikiSyncErrorMessage.value = `知识图谱自动同步失败：${reason}`;
     wikiAgentStatus.value = wikiSyncErrorMessage.value;
@@ -2849,20 +2868,23 @@ async function syncWiki(): Promise<void> {
 }
 
 function resumePendingWikiSync(): void {
-  if (wikiSyncPending && !wikiLoading.value && !wikiRebuilding.value && !wikiSyncing.value) {
-    wikiSyncPending = false;
-    scheduleWikiSync();
-  }
+  if (wikiSyncTimer || wikiLoading.value || wikiRebuilding.value || wikiSyncing.value || !pendingWikiRefresh) return;
+  const { mode, workspaceRoot } = pendingWikiRefresh;
+  pendingWikiRefresh = null;
+  if (!wikiPanelDisposed && workspaceRoot === wikiWorkspaceRoot.value) void syncWiki(mode);
 }
 
-function scheduleWikiSync(): void {
+function scheduleWikiSync(mode: WikiRefreshMode): void {
+  const workspaceRoot = wikiWorkspaceRoot.value;
+  if (pendingWikiRefresh?.workspaceRoot !== workspaceRoot || mode === "sync") {
+    pendingWikiRefresh = { mode, workspaceRoot };
+  }
   if (wikiSyncTimer) {
     clearTimeout(wikiSyncTimer);
   }
-  // 防抖：连续保存/写作后静置约 3s 再做一次本地增量同步，避免频繁写盘。
   wikiSyncTimer = setTimeout(() => {
     wikiSyncTimer = null;
-    void syncWiki();
+    resumePendingWikiSync();
   }, 3000);
 }
 
@@ -3442,31 +3464,25 @@ watch(
   { immediate: true }
 );
 
-watch(
-  () => agentStore.isRunning,
-  (running, wasRunning) => {
-    if (props.relationshipOnly && wasRunning && !running) scheduleWikiSync();
+agentStore.$onAction(({ name, args }) => {
+  if (!props.relationshipOnly || name !== "applyStreamPacket") return;
+  const packet = args[1];
+  if ((packet._type || packet.type) === "TurnPhase" && packet.phase === "story_knowledge_sync"
+      && packet.status === "success" && workspaceRootsMatch(packet.workspaceRoot || "", wikiWorkspaceRoot.value)) {
+    scheduleWikiSync("snapshot");
   }
-);
+});
 
 watch(
-  () => [workspaceStore.lastSavedAt, storyStore.lastLoadedAt] as const,
-  ([nextSaved, nextLoaded], [prevSaved, prevLoaded]) => {
-    if (!props.relationshipOnly) {
-      return;
-    }
-    if (nextSaved === prevSaved && nextLoaded === prevLoaded) {
-      return;
-    }
-    if (!nextSaved && !nextLoaded) {
-      return;
-    }
-    // 保存文件或 Agent 写作后，自动做一次本地增量同步让知识图谱跟上变更。
-    scheduleWikiSync();
+  () => workspaceStore.lastSavedAt,
+  (next, previous) => {
+    if (props.relationshipOnly && next && next !== previous) scheduleWikiSync("sync");
   }
 );
 
 onBeforeUnmount(() => {
+  wikiPanelDisposed = true;
+  pendingWikiRefresh = null;
   if (wikiSyncTimer) {
     clearTimeout(wikiSyncTimer);
     wikiSyncTimer = null;

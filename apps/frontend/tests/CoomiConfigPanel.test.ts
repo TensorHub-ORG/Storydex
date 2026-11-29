@@ -183,6 +183,120 @@ describe("CoomiConfigPanel", () => {
     expect(savedPayload.providers.secondary.type).toBe("openai_compatible");
   });
 
+  it("loads existing token limits, saves edits and clears them back to provider defaults", async () => {
+    api.fetchAgentCoomiConfig.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      ...initialConfig, providers: {
+        ...initialConfig.providers,
+        primary: { ...initialConfig.providers.primary, context_window: 98304, max_output_tokens: 8192 },
+        secondary: { ...initialConfig.providers.secondary, context_window: 128000, max_output_tokens: 16384 }
+      }
+    }) } });
+    const wrapper = shallowMount(CoomiConfigPanel, { props: { visible: true } });
+    await flushPromises();
+    const context = wrapper.get<HTMLSelectElement>("#coomi-context-window");
+    const output = wrapper.get<HTMLInputElement>("#coomi-max-output-tokens");
+    const actions = wrapper.findAll(".coomi-config-action");
+    expect(context.element.value).toBe("custom");
+    expect(wrapper.get<HTMLInputElement>(".coomi-context-custom-input").element.value).toBe("98304");
+    expect(output.element.value).toBe("8192");
+    await context.setValue("256000");
+    await output.setValue("32768");
+    await actions[0].trigger("click");
+    await flushPromises();
+    const saved = JSON.parse(api.updateAgentCoomiConfig.mock.calls[0][0].content);
+    expect(saved.providers.primary).toMatchObject({ context_window: 256000, max_output_tokens: 32768 });
+    expect(saved.providers.secondary).toMatchObject({ context_window: 128000, max_output_tokens: 16384 });
+    expect(context.element.value).toBe("256000");
+    expect(output.element.value).toBe("32768");
+    await context.setValue("");
+    await output.setValue("");
+    await actions[1].trigger("click");
+    await flushPromises();
+    const cleared = JSON.parse(api.updateAgentCoomiConfig.mock.calls[1][0].content);
+    expect(cleared.providers.primary).not.toHaveProperty("context_window");
+    expect(cleared.providers.primary).not.toHaveProperty("max_output_tokens");
+    expect(context.element.value).toBe("");
+    expect(output.element.value).toBe("");
+  });
+
+  it("creates a provider with an independent optional output cap", async () => {
+    const wrapper = shallowMount(CoomiConfigPanel, { props: { visible: true } });
+    await flushPromises();
+    await wrapper.get(".coomi-provider-create-trigger").trigger("click");
+    await wrapper.get(".coomi-provider-custom-option").trigger("click");
+    expect(wrapper.get<HTMLSelectElement>("#coomi-context-window").element.value).toBe("");
+    const output = wrapper.get<HTMLInputElement>("#coomi-max-output-tokens");
+    expect(output.element.value).toBe("");
+    await output.setValue("4096");
+    await wrapper.findAll(".coomi-config-action")[1].trigger("click");
+    await flushPromises();
+    const saved = JSON.parse(api.updateAgentCoomiConfig.mock.calls[0][0].content);
+    expect(saved.active).toBe("new-provider");
+    expect(saved.providers["new-provider"].max_output_tokens).toBe(4096);
+    expect(saved.providers["new-provider"]).not.toHaveProperty("context_window");
+    expect(saved.providers.primary).not.toHaveProperty("max_output_tokens");
+  });
+
+  it("validates integer token limits across providers before saving or applying", async () => {
+    const wrapper = shallowMount(CoomiConfigPanel, { props: { visible: true } });
+    await flushPromises();
+    await wrapper.get("#coomi-context-window").setValue("custom");
+    const context = wrapper.get(".coomi-context-custom-input");
+    const output = wrapper.get("#coomi-max-output-tokens");
+    const actions = wrapper.findAll(".coomi-config-action");
+    await context.setValue("1000abc");
+    await actions[0].trigger("click");
+    expect(wrapper.get(".llm-cfg__error").text()).toContain("上下文窗口必须是正整数");
+    await context.setValue("1000");
+    for (const value of ["0", "-1", "1.5", "1e2", "9007199254740992"]) {
+      await output.setValue(value);
+      await actions[1].trigger("click");
+      expect(wrapper.get(".llm-cfg__error").text()).toContain("最大输出必须是正整数");
+    }
+    await output.setValue("1000");
+    await wrapper.get(".coomi-provider-picker select").setValue("secondary");
+    await actions[0].trigger("click");
+    expect(wrapper.get(".llm-cfg__error").text()).toContain("primary：最大输出必须小于上下文窗口");
+    expect(api.updateAgentCoomiConfig).not.toHaveBeenCalled();
+    await wrapper.get(".coomi-provider-picker select").setValue("primary");
+    await output.setValue("999");
+    await actions[0].trigger("click");
+    await flushPromises();
+    const saved = JSON.parse(api.updateAgentCoomiConfig.mock.calls[0][0].content);
+    expect(saved.providers.primary).toMatchObject({ context_window: 1000, max_output_tokens: 999 });
+  });
+
+  it("keeps existing legacy limits when saving credentials or applying another provider", async () => {
+    api.fetchAgentCoomiConfig.mockResolvedValueOnce({ data: { content: JSON.stringify({
+      ...initialConfig, providers: {
+        primary: { ...initialConfig.providers.primary, context_window: 0, max_output_tokens: 0 },
+        secondary: { ...initialConfig.providers.secondary, context_window: 4096, max_output_tokens: 8192 }
+      }
+    }) } });
+    const wrapper = shallowMount(CoomiConfigPanel, { props: { visible: true } });
+    await flushPromises();
+    const actions = wrapper.findAll(".coomi-config-action");
+    await wrapper.get("#coomi-api-key").setValue("fixture-update");
+    await actions[0].trigger("click");
+    await flushPromises();
+    expect(api.updateAgentCoomiConfig.mock.calls.length).toBe(1);
+    const saved = JSON.parse(api.updateAgentCoomiConfig.mock.calls[0][0].content);
+    expect(saved.providers.primary.api_key === "fixture-update").toBe(true);
+    expect(saved.providers.primary.context_window).toBe(0);
+    expect(saved.providers.primary.max_output_tokens).toBe(0);
+    await wrapper.get(".coomi-provider-picker select").setValue("secondary");
+    await actions[1].trigger("click");
+    await flushPromises();
+    expect(api.updateAgentCoomiConfig.mock.calls.length).toBe(2);
+    const applied = JSON.parse(api.updateAgentCoomiConfig.mock.calls[1][0].content);
+    expect(applied.active).toBe("secondary");
+    expect(applied.providers.secondary.max_output_tokens).toBe(8192);
+    await wrapper.get("#coomi-max-output-tokens").setValue("4096");
+    await actions[0].trigger("click");
+    expect(wrapper.get(".llm-cfg__error").text()).toContain("最大输出必须小于上下文窗口");
+    expect(api.updateAgentCoomiConfig.mock.calls.length).toBe(2);
+  });
+
   it("omits the current provider type from the open menu instead of repeating its label", async () => {
     const wrapper = shallowMount(CoomiConfigPanel, { props: { visible: true } });
     await flushPromises();

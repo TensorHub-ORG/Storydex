@@ -546,18 +546,13 @@ impl ToolRuntime for StorydexTools {
         if self.mutating_custom_names.contains(&call.name) {
             // Custom mutations must obey the same roots and approval mode as file tools.
             if call.name == "StorydexWikiSync" {
-                for relative in [
-                    ".storydex/wiki/knowledge_graph.json",
-                    ".storydex/wiki/WIKI.md",
-                    ".storydex/wiki/index.json",
-                    ".storydex/wiki/projection_status.json",
-                    ".storydex/wiki/source_snapshot.json",
-                    ".storydex/wiki/change_set.json",
-                ] {
-                    let path = match self.policy.resolve_path(relative) {
-                        Ok(path) => path,
-                        Err(error) => return ToolResult::error(error.to_string()),
-                    };
+                let targets = match coomi_services::StorydexKnowledge::new(self.policy.workspace())
+                    .and_then(|knowledge| knowledge.sync_write_targets())
+                {
+                    Ok(targets) => targets,
+                    Err(error) => return ToolResult::error(error.to_string()),
+                };
+                for path in targets {
                     if matches!(
                         self.policy.assess_write(&path),
                         coomi_security::Decision::Deny(_)
@@ -1264,13 +1259,6 @@ async fn complete(request: BridgeRequest, emitter: Emitter) -> Result<()> {
         request.provider.as_deref(),
         request.use_fast_model,
     )?;
-    let reasoning_plan = reasoning_request_plan_best_effort(
-        &provider_config,
-        &provider_config.model,
-        request.reasoning_effort,
-        request.max_output_tokens,
-    );
-    emit_reasoning_plan(&emitter, &provider_config, &reasoning_plan);
     let (provider, replay_provider, provider_mode) = completion_provider(
         provider_config.clone(),
         request.provider_replay_fixture.as_deref(),
@@ -1293,6 +1281,16 @@ async fn complete(request: BridgeRequest, emitter: Emitter) -> Result<()> {
     if let Some(replay) = replay_provider.as_ref() {
         replay.assert_complete()?;
     }
+    let reasoning_plan = reasoning_request_plan_best_effort(
+        &provider_config,
+        &provider_config.model,
+        request.reasoning_effort,
+        response
+            .metadata
+            .max_output_tokens
+            .or(request.max_output_tokens),
+    );
+    emit_reasoning_plan(&emitter, &provider_config, &reasoning_plan);
     emitter.event(
         "completion",
         json!({

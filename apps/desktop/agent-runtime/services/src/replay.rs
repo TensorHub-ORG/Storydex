@@ -255,6 +255,7 @@ impl ReplayModelProvider {
                 streamed: true,
                 provider_items: Vec::new(),
                 metadata: ModelResponseMetadata {
+                    max_output_tokens: request.max_output_tokens,
                     response_model: Some(response_model),
                     finish_reason: Some(finish_reason),
                     response_status: Some(response_status),
